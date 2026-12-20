@@ -41,7 +41,11 @@ fn config(backlog_capacity: usize) -> HostConfig {
 }
 
 fn start(backlog_capacity: usize) -> (EngineHost, EngineClient) {
-    let started = EngineHost::start(common::engine_launch(), config(backlog_capacity));
+    start_with(config(backlog_capacity))
+}
+
+fn start_with(config: HostConfig) -> (EngineHost, EngineClient) {
+    let started = EngineHost::start(common::engine_launch(), config);
     assert!(
         started.is_ok(),
         "the engine host did not start: {:?}",
@@ -254,5 +258,55 @@ fn a_restart_notice_survives_a_full_event_queue() {
     assert!(
         started < ready,
         "the restart notice arrived after the new engine's Ready: {events:?}"
+    );
+}
+
+#[test]
+fn a_command_submitted_during_restart_backoff_reaches_the_replacement_engine() {
+    const BACKOFF_MS: u64 = 1_000;
+    let mut slow_restart = config(ROOMY_BACKLOG);
+    slow_restart.supervisor.backoff_base_ms = BACKOFF_MS;
+    slow_restart.supervisor.backoff_max_ms = BACKOFF_MS;
+    let (host, mut client) = start_with(slow_restart);
+    let first = host.engine_pid();
+    assert!(
+        signal(first, libc::SIGKILL),
+        "could not kill the first engine"
+    );
+    assert!(wait_until(
+        || host.total_restarts() == 1 && host.engine_pid().is_none()
+    ));
+    let submitted_at = Instant::now();
+    let submitted = client.submit_command(navigate(42));
+    assert!(submitted.is_ok(), "{submitted:?}");
+    assert!(
+        host.engine_pid().is_none()
+            && submitted_at.elapsed() < Duration::from_millis(BACKOFF_MS / 2),
+        "the command was not submitted inside the restart backoff"
+    );
+    let Ok(seq) = submitted else {
+        unreachable!("checked above")
+    };
+
+    let mut events: Vec<Stamped<EngineEvent>> = Vec::new();
+    let reached = |events: &[Stamped<EngineEvent>]| {
+        let acked = events.iter().any(|event| {
+            event.epoch == EngineEpoch(2) && event.value == EngineEvent::CommandAck { seq: seq.0 }
+        });
+        let committed = events.iter().any(|event| {
+            event.epoch == EngineEpoch(2)
+                && matches!(
+                    event.value,
+                    EngineEvent::NavigationCommitted { tab: 42, .. }
+                )
+        });
+        acked && committed
+    };
+    assert!(
+        wait_until(|| {
+            client.poll_events(&mut events, 64);
+            reached(&events)
+        }),
+        "a command accepted during the restart backoff never reached the replacement engine: {events:?}"
     );
 }

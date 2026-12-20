@@ -228,7 +228,7 @@ impl Driver {
         if let Some(bytes) = self.stalled.take() {
             self.forward(bytes);
         }
-        while self.stalled.is_none() {
+        while self.stalled.is_none() && self.engine_takes_commands() {
             match self.commands.try_recv() {
                 Ok(outbound) => self.forward_command(outbound),
                 Err(TryRecvError::Empty) => break,
@@ -241,13 +241,15 @@ impl Driver {
         thread::park_timeout(self.config.poll_interval);
     }
 
+    fn engine_takes_commands(&self) -> bool {
+        self.generation.is_some()
+            && matches!(
+                self.supervisor.state(),
+                SupervisorState::Starting { .. } | SupervisorState::Running { .. }
+            )
+    }
+
     fn forward_command(&mut self, outbound: OutboundCommand) {
-        if !matches!(
-            self.supervisor.state(),
-            SupervisorState::Starting { .. } | SupervisorState::Running { .. }
-        ) {
-            return;
-        }
         match (ShellMessage::Command {
             seq: outbound.seq.0,
             command: outbound.command,

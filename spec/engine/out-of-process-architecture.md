@@ -120,6 +120,10 @@ every tick, so a saturated event queue can delay `Started { replacing }` but nev
 `Started` is queued before that engine is spawned and lifecycle drains first, it always reaches the UI before that
 epoch's `Ready`.
 
+The supervisor only takes commands off the client's queue while an engine is `Starting` or `Running`. During a
+restart backoff they stay queued and go to the replacement once it is spawned. A backoff long enough to fill the queue
+makes `submit_command` return `Full` at once, so a command is never accepted and then dropped for lack of an engine.
+
 Submitting `Close { tab }` fences that tab's surfaces. The client remembers the close's `CommandSeq` and drops any
 surface for the tab that is still in flight, until the engine acknowledges that seq or a new epoch begins. A frame the
 engine painted before it saw the close can't bring the tab back.
