@@ -210,7 +210,9 @@ Kani harnesses (`crates/ardia-engine-ipc/src/proofs.rs`, run with
 | `shutdown_from_any_reachable_state_stops_within_the_grace_period_and_never_spawns_again` | From any reachable state, `Shutdown` reaches a terminal state by the grace deadline whatever else arrives, and no `Spawn` follows. |
 | `backoff_never_overflows` | Backoff for any base, max and attempt stays within the max. |
 | `the_frame_decoder_never_panics_or_reads_past_its_input` | Any byte slice decodes without panic; a decoded frame lies inside the input and within the cap. |
-| `engine_message_decoding_never_panics_and_allocates_at_most_its_input`, `shell_message_decoding_never_panics_and_allocates_at_most_its_input` | Any kind and payload decode without panic; decoded text is never longer than the payload. |
+| `text_decoding_never_panics_or_reads_past_its_input` | Length-prefixed UTF-8 text decodes without panic for any bytes, and the decoded text is never longer than the input after its length prefix. |
+| `surface_handle_decoding_never_panics_and_round_trips` | Any bytes decode to a `SurfaceHandle` without panic, and a decoded handle re-encodes to exactly the bytes it was read from. |
+| `engine_message_decoding_never_panics`, `shell_message_decoding_never_panics` | Every message kind decodes any payload up to 19 bytes without panic; text and surface fields beyond that are covered by the two harnesses above. |
 
 ## Rollout: four strangler-fig PRs
 

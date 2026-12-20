@@ -1,10 +1,11 @@
 use crate::epoch::{EngineEpoch, EpochFence};
 use crate::frame::{HEADER_LEN, MAX_PAYLOAD_LEN, decode_frame};
-use crate::message::{Command, EngineMessage, ShellMessage};
+use crate::message::{EngineMessage, ShellMessage};
 use crate::supervisor::{
     Supervisor, SupervisorAction, SupervisorConfig, SupervisorInput, SupervisorState,
 };
 use crate::surface::{SurfaceFrame, SurfaceHandle, SurfaceSlot};
+use crate::wire::{Cursor, Out};
 
 const FENCE_STEPS: usize = 6;
 
@@ -171,32 +172,49 @@ fn the_frame_decoder_never_panics_or_reads_past_its_input() {
     }
 }
 
-const MESSAGE_LEN: usize = 22;
+const TEXT_LEN: usize = 7;
 
 #[kani::proof]
-#[kani::unwind(24)]
-fn engine_message_decoding_never_panics_and_allocates_at_most_its_input() {
-    let bytes: [u8; MESSAGE_LEN] = kani::any();
-    let len: usize = kani::any_where(|len: &usize| *len <= MESSAGE_LEN);
-    let payload = &bytes[..len];
-    if let Ok(stamped) = EngineMessage::decode(kani::any(), payload)
-        && let EngineMessage::NavigationCommitted { url, .. } = stamped.value
-    {
-        assert!(url.len() <= payload.len());
+#[kani::unwind(9)]
+fn text_decoding_never_panics_or_reads_past_its_input() {
+    let bytes: [u8; TEXT_LEN] = kani::any();
+    let len: usize = kani::any_where(|len: &usize| *len <= TEXT_LEN);
+    let mut cursor = Cursor::new(&bytes[..len]);
+    if let Ok(text) = cursor.text() {
+        assert!(text.len() + 4 <= len);
     }
 }
 
+const HANDLE_LEN: usize = 38;
+
 #[kani::proof]
-#[kani::unwind(24)]
-fn shell_message_decoding_never_panics_and_allocates_at_most_its_input() {
+#[kani::unwind(66)]
+fn surface_handle_decoding_never_panics_and_round_trips() {
+    let bytes: [u8; HANDLE_LEN] = kani::any();
+    let len: usize = kani::any_where(|len: &usize| *len <= HANDLE_LEN);
+    let mut cursor = Cursor::new(&bytes[..len]);
+    if let Ok(handle) = SurfaceHandle::decode(&mut cursor) {
+        let mut out = Out::new();
+        handle.encode(&mut out);
+        assert!(out.bytes.len() <= len);
+        assert_eq!(&out.bytes[..], &bytes[..out.bytes.len()]);
+    }
+}
+
+const MESSAGE_LEN: usize = 19;
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn engine_message_decoding_never_panics() {
     let bytes: [u8; MESSAGE_LEN] = kani::any();
     let len: usize = kani::any_where(|len: &usize| *len <= MESSAGE_LEN);
-    let payload = &bytes[..len];
-    if let Ok(ShellMessage::Command {
-        command: Command::Navigate { url, .. },
-        ..
-    }) = ShellMessage::decode(kani::any(), payload)
-    {
-        assert!(url.len() <= payload.len());
-    }
+    let _ = EngineMessage::decode(kani::any(), &bytes[..len]);
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn shell_message_decoding_never_panics() {
+    let bytes: [u8; MESSAGE_LEN] = kani::any();
+    let len: usize = kani::any_where(|len: &usize| *len <= MESSAGE_LEN);
+    let _ = ShellMessage::decode(kani::any(), &bytes[..len]);
 }
