@@ -203,7 +203,6 @@ impl OnboardingWindowView {
             cx.set_global(crate::import::FirstSetupOpen(false));
         })
         .detach();
-        let system = host.onboarding_system();
         let official_plugins = host.official_plugins();
         let mut view = OnboardingWindowView {
             host,
@@ -214,7 +213,7 @@ impl OnboardingWindowView {
             layout_window: None,
             pin_error: None,
             pinned_keys: HashMap::new(),
-            system,
+            system: OnboardingSystem::default(),
             tiles: Vec::new(),
             source_motion: source::SourceMotion::default(),
             selected_preview: None,
@@ -274,6 +273,7 @@ impl OnboardingWindowView {
             _plugins: plugins_link,
         };
         view.sync_app_appearance(cx);
+        view.probe_system(cx);
         view.refresh_tiles();
         if view.flow.step != Step::Intro {
             let flow_cx = view.context();
@@ -291,6 +291,21 @@ impl OnboardingWindowView {
         view.backdrop.apply(window, now);
         window.focus(&view.focus, cx);
         view
+    }
+
+    fn probe_system(&self, cx: &mut Context<Self>) {
+        let host = self.host.clone();
+        cx.spawn(async move |view, cx| {
+            let system = cx
+                .background_spawn(async move { host.onboarding_system() })
+                .await;
+            view.update(cx, |view, cx| {
+                view.system = system;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn sync_app_appearance(&mut self, cx: &mut App) {

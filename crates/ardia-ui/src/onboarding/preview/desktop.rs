@@ -635,12 +635,18 @@ mod tests {
         let handle = cx.add_window(|window, cx| {
             cx.set_reduce_motion(true);
             let mut view = OnboardingWindowView::open(host, true, window, cx);
-            view.system.in_dock = true;
             view.flow.go_to(Step::Home, 0);
             view
         });
         let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
         visual.simulate_resize(gpui::size(gpui::px(1360.), gpui::px(860.)));
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, _, cx| {
+                view.system.in_dock = true;
+                cx.notify();
+            })
+            .unwrap();
         visual.run_until_parked();
         assert!(visual.debug_bounds("onboarding-preview-launch").is_some());
         assert!(visual.debug_bounds("onboarding-replay-login").is_some());
