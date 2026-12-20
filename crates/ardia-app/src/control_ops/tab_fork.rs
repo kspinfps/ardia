@@ -71,12 +71,9 @@ fn close_quietly(c: &AppCoordinator, tabs: Vec<TabId>) {
                 .map(|page| (page, LeaveState::Confirmed)),
         );
     }
-    if let Err(problem) = crate::close_warnings::without_warnings(|| {
-        c.dispatch_action(Action::CloseTabs {
-            tabs,
-            last_closes_window: false,
-        })
-    }) {
+    if let Err(problem) =
+        crate::close_warnings::without_warnings(|| c.dispatch_action(Action::ForgetTabs { tabs }))
+    {
         log::debug!("a tab clone stayed open: {problem}");
     }
 }
@@ -161,7 +158,7 @@ fn close_clone(c: &AppCoordinator, connection: u64, params: &Value) -> Result<Va
         .get("tab")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if state.tab(id).is_none() {
+    if !crate::control_methods::eligible_tab(&state, id) {
         return Err(hidden(id));
     }
     let tab = TabId::new(id);
@@ -201,9 +198,15 @@ fn close_clone(c: &AppCoordinator, connection: u64, params: &Value) -> Result<Va
 
 pub fn close_clones_of(c: &AppCoordinator, connection: u64) {
     let state = c.store().snapshot();
-    let mine = with_forks(&state, |forks| forks.release_tether(connection));
-    ardia_telemetry::counts::add(CLONES_CLOSED_ON_DISCONNECT, mine.len() as u64);
-    close_quietly(c, mine);
+    let mine = with_forks(&state, |forks| forks.tethered_to(connection));
+    close_quietly(c, mine.clone());
+    let after = c.store().snapshot();
+    let gone = mine
+        .iter()
+        .filter(|tab| after.tab(tab.as_str()).is_none())
+        .count();
+    with_forks(&after, |_| ());
+    ardia_telemetry::counts::add(CLONES_CLOSED_ON_DISCONNECT, gone as u64);
 }
 
 pub const METHODS: &[SocketMethod] = &[
@@ -329,5 +332,86 @@ mod tests {
         assert!(state.tab(world.front.as_str()).is_some());
         assert!(state.tab(tethered["tabId"].as_str().unwrap()).is_none());
         assert!(state.tab(kept["tabId"].as_str().unwrap()).is_some());
+    }
+
+    fn pinned_clone(world: &World, connection: u64, tethered: bool) -> TabId {
+        let made = clone_tab(
+            &world.app,
+            connection,
+            &json!({ "tab": world.front.as_str(), "untilDisconnect": tethered }),
+        )
+        .expect("cloned");
+        let copy = TabId::new(made["tabId"].as_str().expect("a clone"));
+        world.app.dispatch_quietly(Action::PinTabs {
+            tabs: vec![copy.clone()],
+            pin: Some(ardia_state::model::TabPin::TILE),
+        });
+        world.pump();
+        assert!(
+            world.app.store().snapshot().tabs[&copy].pin.is_some(),
+            "the clone is pinned"
+        );
+        copy
+    }
+
+    #[test]
+    fn a_pinned_clone_is_removed_by_close_clone_and_by_a_disconnect() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let world = World::new(1);
+        let closed_by_call = pinned_clone(&world, 4, false);
+        let answer =
+            close_clone(&world.app, 4, &json!({ "tab": closed_by_call.as_str() })).expect("closed");
+        world.pump();
+        assert_eq!(answer["closed"], true, "{answer}");
+        assert!(
+            world
+                .app
+                .store()
+                .snapshot()
+                .tab(closed_by_call.as_str())
+                .is_none()
+        );
+        let closed_by_hangup = pinned_clone(&world, 5, true);
+        close_clones_of(&world.app, 5);
+        world.pump();
+        let state = world.app.store().snapshot();
+        assert!(state.tab(closed_by_hangup.as_str()).is_none());
+        assert!(state.tab(world.front.as_str()).is_some());
+    }
+
+    #[test]
+    fn close_clone_answers_a_private_tab_exactly_like_an_unknown_one() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let world = World::new(0);
+        let private = world
+            .app
+            .dispatch_action(Action::OpenWindow {
+                kind: ardia_state::windows::WindowKind::Incognito,
+                profile: None,
+                url: Some("https://secret.example/".into()),
+                frame: None,
+            })
+            .expect("a private window")
+            .window
+            .expect("its id");
+        world.pump();
+        let private_tab = world
+            .app
+            .store()
+            .snapshot()
+            .window(private.as_str())
+            .expect("open")
+            .tab_ids[0]
+            .to_string();
+        let hidden_answer =
+            close_clone(&world.app, 1, &json!({ "tab": private_tab })).expect_err("hidden");
+        let unknown_answer =
+            close_clone(&world.app, 1, &json!({ "tab": "tab-nope" })).expect_err("unknown");
+        assert_eq!(hidden_answer.code, "no_window");
+        assert_eq!(hidden_answer.code, unknown_answer.code);
+        assert_eq!(
+            hidden_answer.message.replace(&private_tab, "<id>"),
+            unknown_answer.message.replace("tab-nope", "<id>")
+        );
     }
 }

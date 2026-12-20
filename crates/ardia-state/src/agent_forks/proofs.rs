@@ -59,8 +59,10 @@ fn a_tab_never_recorded_as_a_clone_is_never_closable_or_released() {
     kani::assume(!ledger.is_clone(&user));
     let owner: u8 = kani::any::<u8>() % 2;
     assert!(ledger.verdict(&user, &owner) == CloseVerdict::NotAClone);
-    let released = ledger.release_tether(kani::any::<u8>() as u64 % 2);
+    let released = ledger.tethered_to(kani::any::<u8>() as u64 % 2);
     assert!(!released.contains(&user));
+    ledger.retain_open(|tab| !released.contains(tab));
+    assert!(ledger.verdict(&user, &owner) == CloseVerdict::NotAClone);
 }
 
 #[kani::proof]
@@ -69,8 +71,10 @@ fn releasing_a_connection_leaves_none_of_its_clones() {
     let mut ledger = one_fork();
     let connection = kani::any::<u8>() as u64 % 2;
     let tethered = ledger.forks[0].tether == Some(connection);
-    let released = ledger.release_tether(connection);
+    let released = ledger.tethered_to(connection);
     assert!(released.len() == usize::from(tethered));
+    assert!(ledger.len() == 1);
+    ledger.retain_open(|tab| !released.contains(tab));
     assert!(ledger.len() == usize::from(!tethered));
 }
 

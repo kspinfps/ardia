@@ -135,17 +135,12 @@ impl<T: Clone + Eq, O: Eq> ForkLedger<T, O> {
         }
     }
 
-    pub fn release_tether(&mut self, connection: u64) -> Vec<T> {
-        let mut released = Vec::new();
-        self.forks.retain(|f| {
-            if f.tether == Some(connection) {
-                released.push(f.copy.clone());
-                false
-            } else {
-                true
-            }
-        });
-        released
+    pub fn tethered_to(&self, connection: u64) -> Vec<T> {
+        self.forks
+            .iter()
+            .filter(|f| f.tether == Some(connection))
+            .map(|f| f.copy.clone())
+            .collect()
     }
 
     pub fn len(&self) -> usize {

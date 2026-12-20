@@ -111,6 +111,7 @@ fn a_tethered_clone_closes_with_its_connection_and_outlives_its_source() {
         .expect("a clone")
         .to_owned();
     assert!(open_tab(&r, &copy));
+    let source_id = source.to_string();
     r.app
         .dispatch_action(Action::CloseTabs {
             tabs: vec![source],
@@ -118,6 +119,7 @@ fn a_tethered_clone_closes_with_its_connection_and_outlives_its_source() {
         })
         .unwrap();
     pump(&r.app);
+    assert!(!open_tab(&r, &source_id), "the person's tab closed");
     assert!(
         open_tab(&r, &copy),
         "closing the person's tab leaves the agent's clone"

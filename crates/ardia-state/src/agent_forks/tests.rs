@@ -83,7 +83,12 @@ fn apply(ledger: &mut ForkLedger<u8, u8>, op: Op) {
             );
         }
         Op::Release(connection) => {
-            let released = ledger.release_tether(connection);
+            let released = ledger.tethered_to(connection);
+            assert_eq!(
+                ledger.forks, before.forks,
+                "listing a connection's clones changes nothing"
+            );
+            ledger.retain_open(|tab| !released.contains(tab));
             let expected: Vec<u8> = before
                 .forks
                 .iter()
@@ -100,9 +105,15 @@ fn apply(ledger: &mut ForkLedger<u8, u8>, op: Op) {
                 .forks
                 .iter()
                 .filter(|f| f.tether != Some(connection))
-                .cloned()
+                .map(|f| Fork {
+                    source: f.source.filter(|s| !released.contains(s)),
+                    ..f.clone()
+                })
                 .collect();
-            assert_eq!(ledger.forks, kept, "other owners' clones stay untouched");
+            assert_eq!(
+                ledger.forks, kept,
+                "other owners' clones stay, unlinked only from a clone that closed"
+            );
         }
         Op::RetainOpen(mask) => {
             ledger.retain_open(|t| open_in(mask, *t));
@@ -297,7 +308,7 @@ fn a_ledger_forgets_clones_the_person_closed_and_unlinks_closed_sources() {
     assert!(ledger.record(copy.clone(), source.clone(), "agent".into(), Some(7)));
     store
         .dispatch(Action::CloseTabs {
-            tabs: vec![source.clone()],
+            tabs: vec![source],
             last_closes_window: false,
         })
         .expect("closed");
@@ -310,13 +321,13 @@ fn a_ledger_forgets_clones_the_person_closed_and_unlinks_closed_sources() {
     );
     store
         .dispatch(Action::CloseTabs {
-            tabs: vec![copy.clone()],
+            tabs: vec![copy],
             last_closes_window: false,
         })
         .expect("closed");
     let state = store.snapshot();
     ledger.retain_open(|t| state.tab(t.as_str()).is_some());
     assert!(ledger.is_empty());
-    assert!(ledger.release_tether(7).is_empty());
+    assert!(ledger.tethered_to(7).is_empty());
     assert!(state.window(windows[0].as_str()).is_some());
 }
