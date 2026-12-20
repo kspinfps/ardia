@@ -6,7 +6,7 @@ use ardia_state::shortcuts::{Key, ShiftLayer};
 use crate::coordinator::AppCoordinator;
 use crate::global_hotkey::driver::Driver;
 use crate::global_hotkey::search::HotKeyRole;
-use crate::global_hotkey::{self, KeyCodes};
+use crate::global_hotkey::{self, Chord, KeyCodes};
 
 #[path = "linux/portal.rs"]
 mod portal;
@@ -86,8 +86,8 @@ thread_local! {
 pub struct Keysyms;
 
 impl KeyCodes for Keysyms {
-    fn code(&mut self, key: Key) -> Option<u32> {
-        keysym(key)
+    fn code(&mut self, key: Key) -> Option<Chord> {
+        keysym(key).map(global_hotkey::unmodified)
     }
 }
 
@@ -95,13 +95,16 @@ pub fn keysym(key: Key) -> Option<u32> {
     Some(match key {
         Key::Char(' ') | Key::Space => 0x20,
         Key::Char(c) => {
-            let c = c.to_lowercase().next()?;
-            let code = u32::from(c);
-            if matches!(code, 0x21..=0x7E | 0xA0..=0xFF) {
-                code
-            } else {
-                0x0100_0000 + code
+            let mut lower = c.to_lowercase();
+            let c = match (lower.next(), lower.next()) {
+                (Some(single), None) => single,
+                _ => c,
+            };
+            let keysym = xkeysym::Keysym::from_char(c);
+            if keysym == xkeysym::Keysym::NoSymbol {
+                return None;
             }
+            keysym.raw()
         }
         Key::Up => 0xFF52,
         Key::Down => 0xFF54,
@@ -154,14 +157,19 @@ fn hop(coordinator: &Weak<AppCoordinator>, job: impl FnOnce(&AppCoordinator) + S
     }
 }
 
-fn pressed(coordinator: &AppCoordinator, role: HotKeyRole, ticket: u64) {
+fn pressed(
+    coordinator: &AppCoordinator,
+    role: HotKeyRole,
+    ticket: u64,
+    activation: Option<String>,
+) {
     let held = BACKEND.with(|cell| {
         cell.borrow()
             .as_ref()
             .is_some_and(|backend| backend.holds(role, ticket))
     });
     if held {
-        coordinator.global_shortcut_pressed(role);
+        coordinator.global_shortcut_pressed(role, activation);
     }
 }
 
@@ -194,7 +202,18 @@ mod tests {
         assert_eq!(keysym(Key::Char('N')), Some(0x6E));
         assert_eq!(keysym(Key::Char('7')), Some(0x37));
         assert_eq!(keysym(Key::Char('\u{f6}')), Some(0xF6));
-        assert_eq!(keysym(Key::Char('\u{434}')), Some(0x0100_0434));
+        assert_eq!(
+            keysym(Key::Char('\u{434}')),
+            Some(0x06C4),
+            "д is the legacy Cyrillic_de keysym that X keymaps carry"
+        );
+        assert_eq!(
+            keysym(Key::Char('\u{3b1}')),
+            Some(0x07E1),
+            "α is Greek_alpha"
+        );
+        assert_eq!(keysym(Key::Char('\u{414}')), Some(0x06C4));
+        assert_eq!(keysym(Key::Char('\u{2603}')), Some(0x0100_2603));
         assert_eq!(keysym(Key::Function(1)), Some(0xFFBE));
         assert_eq!(keysym(Key::Function(12)), Some(0xFFC9));
         assert_eq!(keysym(Key::Function(36)), None);
@@ -216,6 +235,13 @@ mod tests {
             Some("SHIFT+LOGO+space")
         );
         assert_eq!(trigger(chord(0xFFBE, 0)).as_deref(), Some("F1"));
-        assert_eq!(trigger(chord(0x2C, MOD_COMMAND)), None);
+        assert_eq!(
+            trigger(chord(0x2C, MOD_COMMAND)).as_deref(),
+            Some("CTRL+comma")
+        );
+        assert_eq!(
+            trigger(chord(0x06C4, MOD_COMMAND)).as_deref(),
+            Some("CTRL+Cyrillic_de")
+        );
     }
 }

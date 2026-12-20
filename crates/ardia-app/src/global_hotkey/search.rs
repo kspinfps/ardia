@@ -19,9 +19,10 @@ pub fn search_chord_in(shortcut: &Shortcut, codes: &mut impl KeyCodes) -> Option
     if !named_key || !m.option || m.function {
         return None;
     }
+    let typed = codes.code(shortcut.key)?;
     Some(Chord {
-        key_code: codes.code(shortcut.key)?,
-        modifiers: MOD_OPTION | if m.shift { MOD_SHIFT } else { 0 },
+        key_code: typed.key_code,
+        modifiers: MOD_OPTION | if m.shift { MOD_SHIFT } else { 0 } | typed.modifiers,
     })
 }
 

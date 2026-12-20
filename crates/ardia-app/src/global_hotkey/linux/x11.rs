@@ -56,6 +56,35 @@ pub fn x_modifiers(modifiers: u32) -> u16 {
     }
 }
 
+fn same_symbol(mapped: u32, wanted: u32) -> bool {
+    if mapped == wanted {
+        return true;
+    }
+    let typed = |sym: u32| xkeysym::Keysym::new(sym).key_char();
+    mapped != 0 && typed(wanted).is_some() && typed(mapped) == typed(wanted)
+}
+
+pub fn find_keycode(
+    keysyms: &[u32],
+    per_keycode: usize,
+    first: Keycode,
+    wanted: u32,
+) -> Option<(Keycode, bool)> {
+    let rows = || keysyms.chunks(per_keycode.max(1)).enumerate();
+    let at_level = |level: usize| {
+        rows().find_map(|(row, syms)| {
+            syms.get(level)
+                .is_some_and(|sym| same_symbol(*sym, wanted))
+                .then_some(row)
+        })
+    };
+    let (row, shifted) = match at_level(0) {
+        Some(row) => (row, false),
+        None => (at_level(1)?, true),
+    };
+    Some((first.checked_add(u8::try_from(row).ok()?)?, shifted))
+}
+
 fn grabbed(grabs: &Mutex<Vec<Grab>>, keycode: Keycode, state: u16) -> Option<Grab> {
     let mods = state & CHORD_MASK;
     grabs
@@ -96,7 +125,7 @@ impl X11 {
         })
     }
 
-    fn keycode(&self, keysym: u32) -> Option<Keycode> {
+    fn keycode(&self, keysym: u32) -> Option<(Keycode, bool)> {
         let setup = self.connection.setup();
         let first = setup.min_keycode;
         let count = setup.max_keycode.checked_sub(first)?.checked_add(1)?;
@@ -106,12 +135,12 @@ impl X11 {
             .ok()?
             .reply()
             .ok()?;
-        let per = usize::from(mapping.keysyms_per_keycode).max(1);
-        let index = mapping
-            .keysyms
-            .chunks(per)
-            .position(|syms| syms.iter().take(2).any(|sym| *sym == keysym))?;
-        first.checked_add(u8::try_from(index).ok()?)
+        find_keycode(
+            &mapping.keysyms,
+            usize::from(mapping.keysyms_per_keycode),
+            first,
+            keysym,
+        )
     }
 
     fn ungrab(&self, keycode: Keycode, mods: u16, locks: &[u16]) {
@@ -133,8 +162,8 @@ impl GlobalShortcut for X11 {
     type Handle = u64;
 
     fn register(&mut self, role: HotKeyRole, chord: Chord) -> Option<u64> {
-        let keycode = self.keycode(chord.key_code)?;
-        let mods = x_modifiers(chord.modifiers);
+        let (keycode, shifted) = self.keycode(chord.key_code)?;
+        let mods = x_modifiers(chord.modifiers) | if shifted { SHIFT } else { 0 };
         for (done, lock) in LOCK_STATES.iter().enumerate() {
             let grabbed = self
                 .connection
@@ -205,7 +234,7 @@ fn listen(
                 }
                 if presses.pressed(grab.role, u64::from(key.time)) {
                     let (role, ticket) = (grab.role, grab.ticket);
-                    hop(coordinator, move |app| pressed(app, role, ticket));
+                    hop(coordinator, move |app| pressed(app, role, ticket, None));
                 }
             }
             Event::KeyRelease(key) => {
@@ -220,7 +249,9 @@ fn listen(
 
 #[cfg(test)]
 mod tests {
-    use super::{ALT, CONTROL, Grab, LOCK, NUM_LOCK, SHIFT, SUPER, grabbed, x_modifiers};
+    use super::{
+        ALT, CONTROL, Grab, LOCK, NUM_LOCK, SHIFT, SUPER, find_keycode, grabbed, x_modifiers,
+    };
     use crate::global_hotkey::search::HotKeyRole;
     use crate::global_hotkey::{MOD_COMMAND, MOD_CONTROL, MOD_OPTION, MOD_SHIFT};
     use std::sync::Mutex;
@@ -230,6 +261,41 @@ mod tests {
         assert_eq!(x_modifiers(MOD_COMMAND | MOD_OPTION), CONTROL | ALT);
         assert_eq!(x_modifiers(MOD_CONTROL | MOD_SHIFT), SUPER | SHIFT);
         assert_eq!(x_modifiers(0), 0);
+    }
+
+    const US_SLASH_AND_N: [u32; 8] = [0x2F, 0x3F, 0x2F, 0x3F, 0x6E, 0x4E, 0x6E, 0x4E];
+
+    #[test]
+    fn a_symbol_on_the_shift_level_grabs_with_shift() {
+        assert_eq!(
+            find_keycode(&US_SLASH_AND_N, 4, 61, 0x3F),
+            Some((61, true)),
+            "Ctrl+? grabs Shift+slash, not plain slash"
+        );
+        assert_eq!(
+            find_keycode(&US_SLASH_AND_N, 4, 61, 0x2F),
+            Some((61, false))
+        );
+        assert_eq!(
+            find_keycode(&US_SLASH_AND_N, 4, 61, 0x6E),
+            Some((62, false))
+        );
+        assert_eq!(find_keycode(&US_SLASH_AND_N, 4, 61, 0x5A), None);
+    }
+
+    #[test]
+    fn a_legacy_cyrillic_keymap_matches_by_character() {
+        let cyrillic_de = [0x64, 0x44, 0x06C4, 0x06E4];
+        assert_eq!(find_keycode(&cyrillic_de, 2, 40, 0x06C4), Some((41, false)));
+        assert_eq!(
+            find_keycode(&cyrillic_de, 2, 40, 0x0100_0434),
+            Some((41, false)),
+            "a Unicode keysym still finds the legacy Cyrillic_de key"
+        );
+        assert_eq!(
+            find_keycode(&[0x0100_0434, 0], 2, 40, 0x06C4),
+            Some((40, false))
+        );
     }
 
     #[test]

@@ -266,7 +266,7 @@ extern "C" fn pressed(_: *mut c_void, event: *mut c_void, _: *mut c_void) -> i32
             .and_then(|_| hot_key.coordinator.upgrade())
     });
     if let Some(coordinator) = coordinator {
-        coordinator.global_shortcut_pressed(role);
+        coordinator.global_shortcut_pressed(role, None);
     }
     0
 }

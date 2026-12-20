@@ -103,7 +103,9 @@ pub enum ShellEffect {
     ShowAbout,
     MinimizeAll,
     ArrangeInFront,
-    ToggleLittleSearch,
+    ToggleLittleSearch {
+        activation: Option<String>,
+    },
     TrimMemory,
 }
 

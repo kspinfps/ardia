@@ -69,20 +69,45 @@ impl GlobalShortcut for Win32 {
 struct VirtualKeys;
 
 impl KeyCodes for VirtualKeys {
-    fn code(&mut self, key: Key) -> Option<u32> {
+    fn code(&mut self, key: Key) -> Option<Chord> {
         if let Some(code) = named_virtual_key(key) {
-            return Some(code);
+            return Some(global_hotkey::unmodified(code));
         }
         let Key::Char(c) = key else {
             return None;
         };
+        let c = lowercase(c);
         let unit = u16::try_from(u32::from(c)).ok()?;
-        let scan = unsafe { VkKeyScanW(unit) };
-        if scan == -1 {
-            return ascii_virtual_key(c);
-        }
-        Some(u32::from(scan as u16 & 0xFF))
+        typed_with(unsafe { VkKeyScanW(unit) })
+            .or_else(|| ascii_virtual_key(c).map(global_hotkey::unmodified))
     }
+}
+
+pub fn lowercase(c: char) -> char {
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(single), None) => single,
+        _ => c,
+    }
+}
+
+pub fn typed_with(scan: i16) -> Option<Chord> {
+    if scan == -1 {
+        return None;
+    }
+    let [state, virtual_key] = scan.to_be_bytes();
+    let has = |bit: u8| state & bit != 0;
+    let modifiers = if has(1) { global_hotkey::MOD_SHIFT } else { 0 }
+        | if has(2) {
+            global_hotkey::MOD_COMMAND
+        } else {
+            0
+        }
+        | if has(4) { global_hotkey::MOD_OPTION } else { 0 };
+    Some(Chord {
+        key_code: u32::from(virtual_key),
+        modifiers,
+    })
 }
 
 pub fn named_virtual_key(key: Key) -> Option<u32> {
@@ -274,7 +299,7 @@ fn pressed(coordinator: &AppCoordinator, role: HotKeyRole, ticket: u64) {
             .is_some_and(|driver| driver.holds(role, ticket))
     });
     if held {
-        coordinator.global_shortcut_pressed(role);
+        coordinator.global_shortcut_pressed(role, None);
     }
 }
 
@@ -288,8 +313,8 @@ fn revoked(_: &AppCoordinator, role: HotKeyRole, ticket: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ascii_virtual_key, hot_key_modifiers, named_virtual_key};
-    use crate::global_hotkey::{MOD_COMMAND, MOD_CONTROL, MOD_OPTION, MOD_SHIFT};
+    use super::{ascii_virtual_key, hot_key_modifiers, lowercase, named_virtual_key, typed_with};
+    use crate::global_hotkey::{Chord, MOD_COMMAND, MOD_CONTROL, MOD_OPTION, MOD_SHIFT};
     use ardia_state::shortcuts::Key;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOD_ALT, MOD_CONTROL as WIN_CONTROL, MOD_NOREPEAT, MOD_SHIFT as WIN_SHIFT, MOD_WIN,
@@ -308,6 +333,36 @@ mod tests {
         assert_eq!(ascii_virtual_key('n'), Some(0x4E));
         assert_eq!(ascii_virtual_key('7'), Some(0x37));
         assert_eq!(ascii_virtual_key('\u{f6}'), None);
+    }
+
+    #[test]
+    fn a_shifted_or_alt_gr_character_keeps_the_modifiers_that_type_it() {
+        assert_eq!(
+            typed_with(0x01BF),
+            Some(Chord {
+                key_code: 0xBF,
+                modifiers: MOD_SHIFT
+            }),
+            "VkKeyScanW('?') on a US layout is Shift+VK_OEM_2"
+        );
+        assert_eq!(
+            typed_with(0x00BF),
+            Some(Chord {
+                key_code: 0xBF,
+                modifiers: 0
+            })
+        );
+        assert_eq!(
+            typed_with(0x0651),
+            Some(Chord {
+                key_code: 0x51,
+                modifiers: MOD_COMMAND | MOD_OPTION
+            }),
+            "AltGr+Q types @ on a German layout"
+        );
+        assert_eq!(typed_with(-1), None);
+        assert_eq!(lowercase('N'), 'n');
+        assert_eq!(lowercase('?'), '?');
     }
 
     #[test]

@@ -90,12 +90,19 @@ pub fn key_code(key: Key, layout: &KeyLayout) -> Option<u32> {
 }
 
 pub trait KeyCodes {
-    fn code(&mut self, key: Key) -> Option<u32>;
+    fn code(&mut self, key: Key) -> Option<Chord>;
+}
+
+pub fn unmodified(key_code: u32) -> Chord {
+    Chord {
+        key_code,
+        modifiers: 0,
+    }
 }
 
 impl KeyCodes for &KeyLayout {
-    fn code(&mut self, key: Key) -> Option<u32> {
-        key_code(key, self)
+    fn code(&mut self, key: Key) -> Option<Chord> {
+        key_code(key, self).map(unmodified)
     }
 }
 
@@ -114,15 +121,15 @@ impl<F: FnOnce() -> Vec<Option<String>>> LayoutCodes<F> {
 }
 
 impl<F: FnOnce() -> Vec<Option<String>>> KeyCodes for LayoutCodes<F> {
-    fn code(&mut self, key: Key) -> Option<u32> {
+    fn code(&mut self, key: Key) -> Option<Chord> {
         if let Some(code) = fixed_key_code(key) {
-            return Some(code);
+            return Some(unmodified(code));
         }
         let read = &mut self.read;
         let layout = self
             .layout
             .get_or_insert_with(|| read.take().map(|read| read()).unwrap_or_default());
-        key_code(key, layout)
+        key_code(key, layout).map(unmodified)
     }
 }
 
@@ -139,9 +146,10 @@ pub fn chord_in(shortcut: &Shortcut, codes: &mut impl KeyCodes) -> Option<Chord>
     if modifiers & (MOD_COMMAND | MOD_CONTROL) == 0 && !function_key {
         return None;
     }
+    let typed = codes.code(shortcut.key)?;
     Some(Chord {
-        key_code: codes.code(shortcut.key)?,
-        modifiers,
+        key_code: typed.key_code,
+        modifiers: modifiers | typed.modifiers,
     })
 }
 
@@ -183,8 +191,8 @@ pub fn note_app_active(coordinator: &AppCoordinator, active: bool) {
 }
 
 impl AppCoordinator {
-    pub(crate) fn toggle_little_search(&self) {
-        self.effect(crate::coordinator::ShellEffect::ToggleLittleSearch);
+    pub(crate) fn toggle_little_search(&self, activation: Option<String>) {
+        self.effect(crate::coordinator::ShellEffect::ToggleLittleSearch { activation });
     }
 
     pub(crate) fn open_little_ardia_from_search(&self, url: String) {
@@ -192,10 +200,15 @@ impl AppCoordinator {
             return;
         }
         ardia_telemetry::counts::count("little_ardia_search_bar_results_opened");
-        self.summon_little_ardia(Some(url), "little_ardia_search_result_behind");
+        self.summon_little_ardia(Some(url), "little_ardia_search_result_behind", None);
     }
 
-    pub(crate) fn summon_little_ardia(&self, url: Option<String>, behind: &'static str) {
+    pub(crate) fn summon_little_ardia(
+        &self,
+        url: Option<String>,
+        behind: &'static str,
+        activation: Option<String>,
+    ) {
         let summon = !self.config().background && !platform::app_in_front();
         let summoned = match self.dispatch_action(Action::OpenWindow {
             kind: WindowKind::LittleArdia,
@@ -214,6 +227,12 @@ impl AppCoordinator {
         };
         if summon {
             crate::little_handoff::summon_opened(&window);
+        }
+        if let Some(token) = activation.filter(|_| !self.config().background) {
+            self.effect(crate::coordinator::ShellEffect::FocusWindowWithToken {
+                window: window.clone(),
+                token,
+            });
         }
         self.later_under(
             "ardia-little-landing",
@@ -392,6 +411,49 @@ mod tests {
         );
     }
 
+    struct ShiftedQuestionMark;
+
+    impl super::KeyCodes for ShiftedQuestionMark {
+        fn code(&mut self, key: Key) -> Option<Chord> {
+            match key {
+                Key::Char('?') => Some(Chord {
+                    key_code: 0xBF,
+                    modifiers: super::MOD_SHIFT,
+                }),
+                Key::Char('/') => Some(super::unmodified(0xBF)),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn a_character_typed_with_shift_registers_with_shift() {
+        let ctrl = |c| {
+            Shortcut::new(
+                Key::Char(c),
+                Modifiers {
+                    command: true,
+                    ..Modifiers::default()
+                },
+            )
+        };
+        assert_eq!(
+            super::chord_in(&ctrl('?'), &mut ShiftedQuestionMark),
+            Some(Chord {
+                key_code: 0xBF,
+                modifiers: MOD_COMMAND | super::MOD_SHIFT
+            }),
+            "Ctrl+? must not register as Ctrl+/"
+        );
+        assert_eq!(
+            super::chord_in(&ctrl('/'), &mut ShiftedQuestionMark),
+            Some(Chord {
+                key_code: 0xBF,
+                modifiers: MOD_COMMAND
+            })
+        );
+    }
+
     #[test]
     fn chords_need_command_control_or_a_function_key() {
         let cmd_opt_n = Shortcut::new(
@@ -491,7 +553,7 @@ mod tests {
         assert_eq!(littles(&app), 0);
         let consent = ardia_telemetry::consent_now();
         let _ = ardia_telemetry::counts::take(consent.as_ref());
-        app.open_little_ardia_from_shortcut();
+        app.open_little_ardia_from_shortcut(None);
         app.pump();
         assert_eq!(littles(&app), 1, "the press opens Little Ardia");
         let counts = ardia_telemetry::counts::take(consent.as_ref());
@@ -502,6 +564,50 @@ mod tests {
             Some(1),
             "{counts:?}"
         );
+    }
+
+    #[test]
+    fn a_portal_activation_token_reaches_the_window_the_shortcut_opens() {
+        use std::sync::Arc;
+
+        use crate::coordinator::ShellEffect;
+        use crate::global_hotkey::search::HotKeyRole;
+        use ardia_engine::{BrowserEngine, MockBrowserEngine};
+        use ardia_state::windows::WindowKind;
+
+        let store = Arc::new(crate::test_fixtures::fresh_store(IdGen::with_launch(
+            "hotkey-token",
+        )));
+        let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
+        let app = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
+        app.start();
+        app.pump();
+        let _ = app.take_effects();
+        app.global_shortcut_pressed(HotKeyRole::Little, Some("portal-token".into()));
+        app.pump();
+        let little = app
+            .store()
+            .snapshot()
+            .windows
+            .values()
+            .find(|w| w.kind == WindowKind::LittleArdia)
+            .map(|w| w.id.clone())
+            .expect("the press opens Little Ardia");
+        let focused: Vec<_> = app
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                ShellEffect::FocusWindowWithToken { window, token } => Some((window, token)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(focused, [(little, "portal-token".to_owned())]);
+        app.global_shortcut_pressed(HotKeyRole::Search, Some("search-token".into()));
+        app.pump();
+        assert!(app.take_effects().into_iter().any(|effect| matches!(
+            effect,
+            ShellEffect::ToggleLittleSearch { activation: Some(token) } if token == "search-token"
+        )));
     }
 
     #[test]
@@ -528,7 +634,7 @@ mod tests {
         app.pump();
         let consent = ardia_telemetry::consent_now();
         let _ = ardia_telemetry::counts::take(consent.as_ref());
-        app.open_little_ardia_from_shortcut();
+        app.open_little_ardia_from_shortcut(None);
         app.pump();
         let behind = || {
             ardia_telemetry::counts::take(consent.as_ref())

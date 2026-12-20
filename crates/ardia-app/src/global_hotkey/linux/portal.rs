@@ -2,8 +2,9 @@ use std::sync::Weak;
 
 use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
 use ashpd::desktop::{CreateSessionOptions, Session};
-use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use futures::future::Either;
+use futures::{FutureExt, Stream, StreamExt};
 
 use super::{hop, pressed, revoked};
 use crate::coordinator::AppCoordinator;
@@ -22,10 +23,12 @@ enum Op {
     },
 }
 
-enum Input {
-    Op(Op),
-    Activated(String, u64),
-    Deactivated(String, u64),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeySignal {
+    pub id: String,
+    pub at: u64,
+    pub down: bool,
+    pub token: Option<String>,
 }
 
 type Bound = Option<(u64, Session<GlobalShortcuts>)>;
@@ -95,28 +98,8 @@ fn role_of(id: &str) -> Option<HotKeyRole> {
 }
 
 fn key_name(keysym: u32) -> Option<String> {
-    let named = match keysym {
-        0x20 => "space",
-        0xFF08 => "BackSpace",
-        0xFF09 => "Tab",
-        0xFF0D => "Return",
-        0xFF1B => "Escape",
-        0xFF50 => "Home",
-        0xFF51 => "Left",
-        0xFF52 => "Up",
-        0xFF53 => "Right",
-        0xFF54 => "Down",
-        0xFF55 => "Page_Up",
-        0xFF56 => "Page_Down",
-        0xFF57 => "End",
-        0xFFFF => "Delete",
-        0xFFBE..=0xFFE0 => return Some(format!("F{}", keysym - 0xFFBD)),
-        _ => {
-            let c = char::from_u32(keysym).filter(char::is_ascii_alphanumeric)?;
-            return Some(c.to_string());
-        }
-    };
-    Some(named.to_owned())
+    let name = xkeysym::Keysym::new(keysym).name()?;
+    Some(name.strip_prefix("XK_").unwrap_or(name).to_owned())
 }
 
 pub fn trigger(chord: Chord) -> Option<String> {
@@ -179,6 +162,34 @@ fn millis(at: std::time::Duration) -> u64 {
     u64::try_from(at.as_millis()).unwrap_or(u64::MAX)
 }
 
+fn activation_token(
+    options: &std::collections::HashMap<String, ashpd::zvariant::OwnedValue>,
+) -> Option<String> {
+    let token = <&str>::try_from(options.get("activation_token")?).ok()?;
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+pub fn ready_in_order<S: Stream<Item = KeySignal> + Unpin>(
+    first: KeySignal,
+    signals: &mut S,
+) -> Vec<KeySignal> {
+    let mut batch = vec![first];
+    while let Some(Some(signal)) = signals.next().now_or_never() {
+        batch.push(signal);
+    }
+    batch.sort_by_key(|signal| signal.at);
+    batch
+}
+
+pub fn admit(presses: &mut Presses, role: HotKeyRole, signal: &KeySignal) -> bool {
+    if signal.down {
+        presses.pressed(role, signal.at)
+    } else {
+        presses.released(role, signal.at);
+        false
+    }
+}
+
 async fn refuse_everything(coordinator: &Weak<AppCoordinator>, mut waiting: UnboundedReceiver<Op>) {
     while let Some(op) = waiting.next().await {
         if let Op::Register { ticket, role, .. } = op {
@@ -204,61 +215,144 @@ async fn serve(coordinator: Weak<AppCoordinator>, waiting: UnboundedReceiver<Op>
         }
     };
     let presses_in = activated
-        .map(|press| Input::Activated(press.shortcut_id().to_owned(), millis(press.timestamp())))
-        .boxed_local();
-    let releases_in = deactivated
-        .map(|release| {
-            Input::Deactivated(
-                release.shortcut_id().to_owned(),
-                millis(release.timestamp()),
-            )
+        .map(|press| KeySignal {
+            id: press.shortcut_id().to_owned(),
+            at: millis(press.timestamp()),
+            down: true,
+            token: activation_token(press.options()),
         })
         .boxed_local();
-    let mut inputs = futures::stream::select(
-        waiting.map(Input::Op),
-        futures::stream::select(presses_in, releases_in),
-    );
+    let releases_in = deactivated
+        .map(|release| KeySignal {
+            id: release.shortcut_id().to_owned(),
+            at: millis(release.timestamp()),
+            down: false,
+            token: None,
+        })
+        .boxed_local();
+    let mut keys = futures::stream::select(presses_in, releases_in);
+    let mut waiting = waiting;
     let mut sessions: [Bound; 2] = [None, None];
     let mut presses = Presses::default();
-    while let Some(input) = inputs.next().await {
-        match input {
-            Input::Op(Op::Register {
-                ticket,
-                role,
-                chord,
-            }) => {
-                release(&mut sessions[role.index()]).await;
-                presses.forget(role);
-                match bind(&portal, role, chord).await {
-                    Ok(Some(session)) => sessions[role.index()] = Some((ticket, session)),
-                    Ok(None) => hop(&coordinator, move |app| revoked(app, role, ticket)),
-                    Err(problem) => {
-                        log::info!("the global shortcuts portal refused a shortcut: {problem}");
-                        hop(&coordinator, move |app| revoked(app, role, ticket));
-                    }
-                }
+    loop {
+        let signals = match futures::future::select(waiting.next(), keys.next()).await {
+            Either::Left((Some(op), _)) => {
+                apply(&portal, &coordinator, &mut sessions, &mut presses, op).await;
+                continue;
             }
-            Input::Op(Op::Unregister { role }) => {
-                release(&mut sessions[role.index()]).await;
-                presses.forget(role);
+            Either::Right((Some(first), _)) => ready_in_order(first, &mut keys),
+            Either::Left((None, _)) | Either::Right((None, _)) => return,
+        };
+        for signal in signals {
+            let Some(role) = role_of(&signal.id) else {
+                continue;
+            };
+            let Some(ticket) = sessions[role.index()].as_ref().map(|(ticket, _)| *ticket) else {
+                continue;
+            };
+            if admit(&mut presses, role, &signal) {
+                let token = signal.token;
+                hop(&coordinator, move |app| pressed(app, role, ticket, token));
             }
-            Input::Activated(id, at) => {
-                let Some(role) = role_of(&id) else {
-                    continue;
-                };
-                let Some(ticket) = sessions[role.index()].as_ref().map(|(ticket, _)| *ticket)
-                else {
-                    continue;
-                };
-                if presses.pressed(role, at) {
-                    hop(&coordinator, move |app| pressed(app, role, ticket));
-                }
-            }
-            Input::Deactivated(id, at) => {
-                if let Some(role) = role_of(&id) {
-                    presses.released(role, at);
+        }
+    }
+}
+
+async fn apply(
+    portal: &GlobalShortcuts,
+    coordinator: &Weak<AppCoordinator>,
+    sessions: &mut [Bound; 2],
+    presses: &mut Presses,
+    op: Op,
+) {
+    match op {
+        Op::Register {
+            ticket,
+            role,
+            chord,
+        } => {
+            release(&mut sessions[role.index()]).await;
+            presses.forget(role);
+            match bind(portal, role, chord).await {
+                Ok(Some(session)) => sessions[role.index()] = Some((ticket, session)),
+                Ok(None) => hop(coordinator, move |app| revoked(app, role, ticket)),
+                Err(problem) => {
+                    log::info!("the global shortcuts portal refused a shortcut: {problem}");
+                    hop(coordinator, move |app| revoked(app, role, ticket));
                 }
             }
         }
+        Op::Unregister { role } => {
+            release(&mut sessions[role.index()]).await;
+            presses.forget(role);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KeySignal, activation_token, admit, ready_in_order, role_of, shortcut_id};
+    use crate::global_hotkey::registry::Presses;
+    use crate::global_hotkey::search::HotKeyRole;
+    use ashpd::zvariant::{OwnedValue, Str};
+    use futures::{FutureExt, StreamExt};
+
+    fn signal(role: HotKeyRole, at: u64, down: bool) -> KeySignal {
+        KeySignal {
+            id: shortcut_id(role).to_owned(),
+            at,
+            down,
+            token: None,
+        }
+    }
+
+    #[test]
+    fn overlapping_presses_replay_in_order_before_the_held_key_gate() {
+        use HotKeyRole::{Little, Search};
+        let downs = futures::stream::iter([signal(Little, 1, true), signal(Search, 2, true)]);
+        let ups = futures::stream::iter([signal(Search, 3, false), signal(Little, 4, false)]);
+        let mut keys = futures::stream::select(downs, ups);
+        let first = keys
+            .next()
+            .now_or_never()
+            .flatten()
+            .expect("a signal is ready");
+        let batch = ready_in_order(first, &mut keys);
+        assert_eq!(
+            batch.iter().map(|signal| signal.at).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        let mut presses = Presses::default();
+        let fired: Vec<_> = batch
+            .iter()
+            .filter(|signal| {
+                admit(
+                    &mut presses,
+                    role_of(&signal.id).expect("our shortcut"),
+                    signal,
+                )
+            })
+            .map(|signal| signal.at)
+            .collect();
+        assert_eq!(fired, [1, 2]);
+        assert!(
+            admit(&mut presses, Search, &signal(Search, 5, true)),
+            "Search's next real press still fires after both keys were released"
+        );
+    }
+
+    #[test]
+    fn the_activation_token_is_read_from_the_press_options() {
+        let options = std::collections::HashMap::from([(
+            "activation_token".to_owned(),
+            OwnedValue::from(Str::from("xdg-token")),
+        )]);
+        assert_eq!(activation_token(&options).as_deref(), Some("xdg-token"));
+        let empty = std::collections::HashMap::from([(
+            "activation_token".to_owned(),
+            OwnedValue::from(Str::from("")),
+        )]);
+        assert_eq!(activation_token(&empty), None);
+        assert_eq!(activation_token(&std::collections::HashMap::new()), None);
     }
 }
