@@ -94,7 +94,7 @@ impl Tx<'_> {
             {
                 tab.pinned_url = Some(home);
             } else if tab.pinned_url.is_none() {
-                tab.pinned_url = Some(tab.url.clone()).filter(|u| !u.is_empty());
+                tab.pinned_url = crate::tabs::pins::pin_address(&tab.url);
             }
         }
         tab.opener_id = spec.opener.clone();
@@ -452,7 +452,7 @@ impl Tx<'_> {
             && !tab.pin.as_ref().is_some_and(TabPin::is_row);
         if let Some(t) = self.tab_mut(id) {
             t.pin = pin;
-            t.pinned_url = home.filter(|h| !h.is_empty());
+            t.pinned_url = home.filter(|h| !crate::tabs::is_blank_address(h));
         }
         if becomes_row {
             self.place_after_pinned_tabs(&tab.window_id, id);
@@ -742,7 +742,7 @@ impl Tx<'_> {
         if !tab.live.peek && update.url.as_ref().is_some_and(|u| !same_page(u, &tab.url)) {
             self.settle_peeks(&HashSet::from([id.clone()]));
         }
-        let persisted = update.url.as_ref().is_some_and(|u| *u != tab.url);
+        let persisted = update.url.as_ref().is_some_and(|u| tab.takes_address(u));
         let tile_icon = update.favicon.is_some() && crate::pin_share::is_top_app(&tab);
         let cosmetic = update.title.as_ref().is_some_and(|t| *t != tab.title)
             || update.favicon.as_ref().is_some_and(|f| *f != tab.favicon)
@@ -768,7 +768,7 @@ impl Tx<'_> {
                 if let Some(requested) = update.requested.as_deref() {
                     t.page.request(requested);
                 }
-                t.url = url;
+                t.take_address(url);
                 t.live.navigation = None;
             }
             if let Some(title) = update.title {
