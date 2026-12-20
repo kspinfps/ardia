@@ -73,8 +73,10 @@ pub fn find_keycode(
     let rows = || keysyms.chunks(per_keycode.max(1)).enumerate();
     let at_level = |level: usize| {
         rows().find_map(|(row, syms)| {
-            syms.get(level)
-                .is_some_and(|sym| same_symbol(*sym, wanted))
+            syms.iter()
+                .skip(level)
+                .step_by(2)
+                .any(|sym| same_symbol(*sym, wanted))
                 .then_some(row)
         })
     };
@@ -294,6 +296,24 @@ mod tests {
         );
         assert_eq!(
             find_keycode(&[0x0100_0434, 0], 2, 40, 0x06C4),
+            Some((40, false))
+        );
+    }
+
+    #[test]
+    fn a_symbol_in_a_secondary_layout_group_is_found() {
+        let us_then_russian = [0x64, 0x44, 0x64, 0x44, 0x06C4, 0x06E4, 0, 0];
+        assert_eq!(
+            find_keycode(&us_then_russian, 8, 40, 0x06C4),
+            Some((40, false)),
+            "Cyrillic_de sits in the second group of the d key"
+        );
+        assert_eq!(
+            find_keycode(&us_then_russian, 8, 40, 0x06E4),
+            Some((40, true))
+        );
+        assert_eq!(
+            find_keycode(&us_then_russian, 8, 40, 0x64),
             Some((40, false))
         );
     }

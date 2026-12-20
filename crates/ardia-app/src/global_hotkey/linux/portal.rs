@@ -25,13 +25,32 @@ enum Op {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeySignal {
+    pub session: String,
     pub id: String,
     pub at: u64,
     pub down: bool,
     pub token: Option<String>,
 }
 
-type Bound = Option<(u64, Session<GlobalShortcuts>)>;
+struct Live {
+    ticket: u64,
+    path: String,
+    session: Session<GlobalShortcuts>,
+}
+
+type Bound = Option<Live>;
+
+fn session_path(session: &Session<GlobalShortcuts>) -> Option<String> {
+    serde_json::to_value(session)
+        .ok()?
+        .as_str()
+        .map(str::to_owned)
+}
+
+pub fn ticket_for(live: Option<(u64, &str)>, signal: &KeySignal) -> Option<u64> {
+    let (ticket, path) = live?;
+    (path == signal.session).then_some(ticket)
+}
 
 pub struct Portal {
     ops: UnboundedSender<Op>,
@@ -153,8 +172,8 @@ async fn close(session: &Session<GlobalShortcuts>) {
 }
 
 async fn release(bound: &mut Bound) {
-    if let Some((_, session)) = bound.take() {
-        close(&session).await;
+    if let Some(live) = bound.take() {
+        close(&live.session).await;
     }
 }
 
@@ -216,6 +235,7 @@ async fn serve(coordinator: Weak<AppCoordinator>, waiting: UnboundedReceiver<Op>
     };
     let presses_in = activated
         .map(|press| KeySignal {
+            session: press.session_handle().as_str().to_owned(),
             id: press.shortcut_id().to_owned(),
             at: millis(press.timestamp()),
             down: true,
@@ -224,6 +244,7 @@ async fn serve(coordinator: Weak<AppCoordinator>, waiting: UnboundedReceiver<Op>
         .boxed_local();
     let releases_in = deactivated
         .map(|release| KeySignal {
+            session: release.session_handle().as_str().to_owned(),
             id: release.shortcut_id().to_owned(),
             at: millis(release.timestamp()),
             down: false,
@@ -247,7 +268,10 @@ async fn serve(coordinator: Weak<AppCoordinator>, waiting: UnboundedReceiver<Op>
             let Some(role) = role_of(&signal.id) else {
                 continue;
             };
-            let Some(ticket) = sessions[role.index()].as_ref().map(|(ticket, _)| *ticket) else {
+            let live = sessions[role.index()]
+                .as_ref()
+                .map(|live| (live.ticket, live.path.as_str()));
+            let Some(ticket) = ticket_for(live, &signal) else {
                 continue;
             };
             if admit(&mut presses, role, &signal) {
@@ -274,7 +298,19 @@ async fn apply(
             release(&mut sessions[role.index()]).await;
             presses.forget(role);
             match bind(portal, role, chord).await {
-                Ok(Some(session)) => sessions[role.index()] = Some((ticket, session)),
+                Ok(Some(session)) => match session_path(&session) {
+                    Some(path) => {
+                        sessions[role.index()] = Some(Live {
+                            ticket,
+                            path,
+                            session,
+                        })
+                    }
+                    None => {
+                        close(&session).await;
+                        hop(coordinator, move |app| revoked(app, role, ticket));
+                    }
+                },
                 Ok(None) => hop(coordinator, move |app| revoked(app, role, ticket)),
                 Err(problem) => {
                     log::info!("the global shortcuts portal refused a shortcut: {problem}");
@@ -291,7 +327,9 @@ async fn apply(
 
 #[cfg(test)]
 mod tests {
-    use super::{KeySignal, activation_token, admit, ready_in_order, role_of, shortcut_id};
+    use super::{
+        KeySignal, activation_token, admit, ready_in_order, role_of, shortcut_id, ticket_for,
+    };
     use crate::global_hotkey::registry::Presses;
     use crate::global_hotkey::search::HotKeyRole;
     use ashpd::zvariant::{OwnedValue, Str};
@@ -299,6 +337,7 @@ mod tests {
 
     fn signal(role: HotKeyRole, at: u64, down: bool) -> KeySignal {
         KeySignal {
+            session: "/org/freedesktop/portal/desktop/session/1_7/new".to_owned(),
             id: shortcut_id(role).to_owned(),
             at,
             down,
@@ -339,6 +378,23 @@ mod tests {
             admit(&mut presses, Search, &signal(Search, 5, true)),
             "Search's next real press still fires after both keys were released"
         );
+    }
+
+    #[test]
+    fn a_signal_from_a_replaced_session_never_reaches_the_new_binding() {
+        let current = signal(HotKeyRole::Little, 7, true);
+        let live = Some((9, current.session.as_str()));
+        assert_eq!(ticket_for(live, &current), Some(9));
+        let stale = KeySignal {
+            session: "/org/freedesktop/portal/desktop/session/1_7/old".to_owned(),
+            ..current.clone()
+        };
+        assert_eq!(
+            ticket_for(live, &stale),
+            None,
+            "a buffered press from the old session must not open Little Ardia"
+        );
+        assert_eq!(ticket_for(None, &current), None);
     }
 
     #[test]
