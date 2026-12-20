@@ -1,0 +1,321 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
+use std::thread::Thread;
+
+use crate::epoch::{EngineEpoch, EpochFence, Stamped};
+use crate::message::{Command, EngineEvent};
+use crate::surface::{SurfaceFrame, SurfaceSlot};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CommandSeq(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackpressureError {
+    Full(Command),
+    Disconnected(Command),
+}
+
+impl std::fmt::Display for BackpressureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BackpressureError::Full(_) => write!(f, "the engine command queue is full"),
+            BackpressureError::Disconnected(_) => write!(f, "the engine host has stopped"),
+        }
+    }
+}
+
+impl std::error::Error for BackpressureError {}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollSummary {
+    pub delivered: usize,
+    pub dropped_stale: usize,
+    pub surface_updated: bool,
+    pub epoch_advanced: bool,
+    pub host_gone: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct OutboundCommand {
+    pub(crate) seq: CommandSeq,
+    pub(crate) command: Command,
+}
+
+pub(crate) struct HostSide {
+    pub(crate) commands: Receiver<OutboundCommand>,
+    pub(crate) events: SyncSender<Stamped<EngineEvent>>,
+    pub(crate) published_epoch: Arc<AtomicU64>,
+}
+
+pub struct EngineClient {
+    commands: SyncSender<OutboundCommand>,
+    events: Receiver<Stamped<EngineEvent>>,
+    published_epoch: Arc<AtomicU64>,
+    fence: EpochFence,
+    surface: SurfaceSlot,
+    next_seq: u64,
+    dropped_stale_total: u64,
+    host_thread: Option<Thread>,
+}
+
+pub(crate) fn connect(command_capacity: usize, event_capacity: usize) -> (EngineClient, HostSide) {
+    let (command_tx, command_rx) = sync_channel(command_capacity);
+    let (event_tx, event_rx) = sync_channel(event_capacity);
+    let published_epoch = Arc::new(AtomicU64::new(EngineEpoch::NONE.get()));
+    let client = EngineClient {
+        commands: command_tx,
+        events: event_rx,
+        published_epoch: Arc::clone(&published_epoch),
+        fence: EpochFence::default(),
+        surface: SurfaceSlot::default(),
+        next_seq: 1,
+        dropped_stale_total: 0,
+        host_thread: None,
+    };
+    (
+        client,
+        HostSide {
+            commands: command_rx,
+            events: event_tx,
+            published_epoch,
+        },
+    )
+}
+
+impl EngineClient {
+    pub(crate) fn wake_with(&mut self, host_thread: Thread) {
+        self.host_thread = Some(host_thread);
+    }
+
+    pub fn submit_command(&mut self, command: Command) -> Result<CommandSeq, BackpressureError> {
+        let seq = CommandSeq(self.next_seq);
+        match self.commands.try_send(OutboundCommand { seq, command }) {
+            Ok(()) => {
+                self.next_seq = self.next_seq.wrapping_add(1).max(1);
+                if let Some(host_thread) = &self.host_thread {
+                    host_thread.unpark();
+                }
+                Ok(seq)
+            }
+            Err(TrySendError::Full(outbound)) => Err(BackpressureError::Full(outbound.command)),
+            Err(TrySendError::Disconnected(outbound)) => {
+                Err(BackpressureError::Disconnected(outbound.command))
+            }
+        }
+    }
+
+    pub fn poll_events(
+        &mut self,
+        out: &mut Vec<Stamped<EngineEvent>>,
+        budget: usize,
+    ) -> PollSummary {
+        let mut summary = PollSummary {
+            epoch_advanced: self
+                .fence
+                .observe(EngineEpoch(self.published_epoch.load(Ordering::Acquire))),
+            ..PollSummary::default()
+        };
+        while summary.delivered + summary.dropped_stale < budget {
+            let stamped = match self.events.try_recv() {
+                Ok(stamped) => stamped,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    summary.host_gone = true;
+                    break;
+                }
+            };
+            if let EngineEvent::Surface(frame) = stamped.value {
+                let before = self.fence.current();
+                if self.surface.offer(&mut self.fence, frame) {
+                    summary.surface_updated = true;
+                    summary.epoch_advanced |= self.fence.current() != before;
+                    summary.delivered += 1;
+                } else {
+                    summary.dropped_stale += 1;
+                }
+                continue;
+            }
+            let verdict = self.fence.admit(stamped.epoch);
+            if verdict.admitted() {
+                summary.epoch_advanced |= !matches!(verdict, crate::epoch::FenceVerdict::Current);
+                out.push(stamped);
+                summary.delivered += 1;
+            } else {
+                summary.dropped_stale += 1;
+            }
+        }
+        self.dropped_stale_total = self
+            .dropped_stale_total
+            .saturating_add(summary.dropped_stale as u64);
+        summary
+    }
+
+    pub fn latest_surface_frame(&self) -> Option<SurfaceFrame> {
+        self.surface.latest(&self.fence)
+    }
+
+    pub fn current_epoch(&self) -> EngineEpoch {
+        self.fence.current()
+    }
+
+    pub fn dropped_stale_total(&self) -> u64 {
+        self.dropped_stale_total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::surface::SurfaceHandle;
+
+    fn navigate(tab: u64) -> Command {
+        Command::Navigate {
+            tab,
+            url: "https://ardia.dev/".into(),
+        }
+    }
+
+    #[test]
+    fn a_full_queue_refuses_at_once_instead_of_waiting_for_the_engine() {
+        let (mut client, host) = connect(2, 4);
+        assert_eq!(client.submit_command(navigate(1)), Ok(CommandSeq(1)));
+        assert_eq!(client.submit_command(navigate(2)), Ok(CommandSeq(2)));
+        let started = Instant::now();
+        let (done_tx, done_rx) = sync_channel(1);
+        std::thread::spawn(move || {
+            let refused = client.submit_command(navigate(3));
+            let _ = done_tx.try_send((client, refused));
+        });
+        let mut finished = done_rx.try_recv();
+        while matches!(finished, Err(TryRecvError::Empty))
+            && started.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::yield_now();
+            finished = done_rx.try_recv();
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "submit_command waited on a full queue"
+        );
+        let Ok((mut client, refused)) = finished else {
+            unreachable!("submit_command never returned on a full queue")
+        };
+        assert_eq!(refused, Err(BackpressureError::Full(navigate(3))));
+        assert!(host.commands.try_recv().is_ok());
+        assert_eq!(client.submit_command(navigate(3)), Ok(CommandSeq(3)));
+        drop(host);
+        assert_eq!(
+            client.submit_command(navigate(4)),
+            Err(BackpressureError::Disconnected(navigate(4)))
+        );
+    }
+
+    #[test]
+    fn events_from_an_engine_the_host_already_replaced_are_dropped() {
+        let (mut client, host) = connect(1, 16);
+        let send = |epoch: u64, value: EngineEvent| {
+            host.events
+                .try_send(Stamped {
+                    epoch: EngineEpoch(epoch),
+                    value,
+                })
+                .is_ok()
+        };
+        host.published_epoch.store(1, Ordering::Release);
+        assert!(send(1, EngineEvent::Ready));
+        assert!(send(1, EngineEvent::CommandAck { seq: 1 }));
+        let mut out = Vec::new();
+        let summary = client.poll_events(&mut out, 16);
+        assert_eq!(
+            (
+                summary.delivered,
+                summary.dropped_stale,
+                summary.epoch_advanced
+            ),
+            (2, 0, true)
+        );
+
+        host.published_epoch.store(2, Ordering::Release);
+        assert!(send(1, EngineEvent::CommandAck { seq: 2 }));
+        assert!(send(
+            2,
+            EngineEvent::Started {
+                replacing: Some(crate::message::LossReason::Hung)
+            }
+        ));
+        assert!(send(
+            1,
+            EngineEvent::NavigationCommitted {
+                tab: 1,
+                url: "https://stale.example/".into()
+            }
+        ));
+        assert!(send(2, EngineEvent::Ready));
+        out.clear();
+        let summary = client.poll_events(&mut out, 16);
+        assert_eq!((summary.delivered, summary.dropped_stale), (2, 2));
+        assert!(out.iter().all(|event| event.epoch == EngineEpoch(2)));
+        assert_eq!(client.dropped_stale_total(), 2);
+    }
+
+    #[test]
+    fn a_surface_from_a_replaced_engine_is_never_shown() {
+        let (mut client, host) = connect(1, 16);
+        let surface = |epoch: u64, frame_seq: u64| SurfaceFrame {
+            epoch: EngineEpoch(epoch),
+            tab: 1,
+            frame_seq,
+            handle: SurfaceHandle::MacOsCaContext {
+                context_id: epoch as u32,
+                width: 10,
+                height: 10,
+                scale_bits: 1.0f32.to_bits(),
+            },
+        };
+        assert!(
+            host.events
+                .try_send(Stamped {
+                    epoch: EngineEpoch(1),
+                    value: EngineEvent::Surface(surface(1, 1))
+                })
+                .is_ok()
+        );
+        let mut out = Vec::new();
+        assert!(client.poll_events(&mut out, 16).surface_updated);
+        assert_eq!(client.latest_surface_frame(), Some(surface(1, 1)));
+        host.published_epoch.store(2, Ordering::Release);
+        assert!(
+            host.events
+                .try_send(Stamped {
+                    epoch: EngineEpoch(1),
+                    value: EngineEvent::Surface(surface(1, 2))
+                })
+                .is_ok()
+        );
+        let summary = client.poll_events(&mut out, 16);
+        assert!(!summary.surface_updated);
+        assert_eq!(client.latest_surface_frame(), None);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn polling_stops_at_its_budget() {
+        let (mut client, host) = connect(1, 16);
+        for seq in 0..10 {
+            assert!(
+                host.events
+                    .try_send(Stamped {
+                        epoch: EngineEpoch(1),
+                        value: EngineEvent::CommandAck { seq }
+                    })
+                    .is_ok()
+            );
+        }
+        let mut out = Vec::new();
+        assert_eq!(client.poll_events(&mut out, 4).delivered, 4);
+        assert_eq!(client.poll_events(&mut out, 100).delivered, 6);
+    }
+}

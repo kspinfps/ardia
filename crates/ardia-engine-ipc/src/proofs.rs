@@ -1,0 +1,202 @@
+use crate::epoch::{EngineEpoch, EpochFence};
+use crate::frame::{HEADER_LEN, MAX_PAYLOAD_LEN, decode_frame};
+use crate::message::{Command, EngineMessage, ShellMessage};
+use crate::supervisor::{
+    Supervisor, SupervisorAction, SupervisorConfig, SupervisorInput, SupervisorState,
+};
+use crate::surface::{SurfaceFrame, SurfaceHandle, SurfaceSlot};
+
+const FENCE_STEPS: usize = 6;
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn epoch_fence_never_admits_an_epoch_older_than_one_already_seen() {
+    let mut fence = EpochFence::default();
+    let mut highest_seen = EngineEpoch::NONE;
+    let mut last_admitted = EngineEpoch::NONE;
+    for _ in 0..FENCE_STEPS {
+        let epoch = EngineEpoch(kani::any());
+        if kani::any() {
+            let advanced = fence.observe(epoch);
+            assert_eq!(advanced, epoch > highest_seen);
+            if epoch > highest_seen {
+                highest_seen = epoch;
+            }
+        } else {
+            let admitted = fence.admit(epoch).admitted();
+            if epoch < highest_seen || epoch == EngineEpoch::NONE {
+                assert!(!admitted);
+            } else {
+                assert!(admitted);
+                assert!(epoch >= last_admitted);
+                last_admitted = epoch;
+                highest_seen = epoch;
+            }
+        }
+        assert_eq!(fence.current(), highest_seen);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn the_latest_surface_always_belongs_to_the_current_engine() {
+    let mut fence = EpochFence::default();
+    let mut slot = SurfaceSlot::default();
+    for _ in 0..4 {
+        let frame = SurfaceFrame {
+            epoch: EngineEpoch(kani::any_where(|epoch: &u64| *epoch < 8)),
+            tab: kani::any_where(|tab: &u64| *tab < 2),
+            frame_seq: kani::any_where(|seq: &u64| *seq < 8),
+            handle: SurfaceHandle::MacOsCaContext {
+                context_id: 1,
+                width: 1,
+                height: 1,
+                scale_bits: 0,
+            },
+        };
+        let before = fence.current();
+        if kani::any() {
+            fence.observe(EngineEpoch(kani::any_where(|epoch: &u64| *epoch < 8)));
+        }
+        let accepted = slot.offer(&mut fence, frame);
+        if accepted {
+            assert!(frame.epoch >= before);
+        }
+        if let Some(shown) = slot.latest(&fence) {
+            assert_eq!(shown.epoch, fence.current());
+        }
+    }
+}
+
+fn small_config() -> SupervisorConfig {
+    SupervisorConfig {
+        heartbeat_interval_ms: 2,
+        hang_timeout_ms: 5,
+        startup_timeout_ms: 7,
+        shutdown_grace_ms: 3,
+        backoff_base_ms: 1,
+        backoff_max_ms: 4,
+        stable_after_ms: 6,
+        max_consecutive_restarts: 2,
+    }
+}
+
+fn any_input(epoch: EngineEpoch) -> SupervisorInput {
+    let other = EngineEpoch(kani::any_where(|value: &u64| *value < 6));
+    match kani::any::<u8>() % 6 {
+        0 => SupervisorInput::Start,
+        1 => SupervisorInput::Alive { epoch },
+        2 => SupervisorInput::Exited { epoch },
+        3 => SupervisorInput::Alive { epoch: other },
+        4 => SupervisorInput::Exited { epoch: other },
+        _ => SupervisorInput::Tick,
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn the_supervisor_stays_bounded_and_monotone_under_any_input() {
+    let config = small_config();
+    let mut supervisor = Supervisor::new(config);
+    let mut now: u64 = kani::any();
+    let mut last_epoch = supervisor.epoch();
+    for _ in 0..8 {
+        let delta: u64 = kani::any_where(|delta: &u64| *delta <= 10);
+        now = now.saturating_add(delta);
+        let action = supervisor.step(now, any_input(supervisor.epoch()));
+        assert!(supervisor.epoch() >= last_epoch);
+        if let SupervisorAction::Spawn { epoch } = action {
+            assert!(epoch > last_epoch);
+            assert_eq!(epoch, supervisor.epoch());
+        }
+        if let SupervisorAction::Kill { epoch, .. }
+        | SupervisorAction::SendHeartbeat { epoch }
+        | SupervisorAction::RequestShutdown { epoch } = action
+        {
+            assert_eq!(epoch, supervisor.epoch());
+        }
+        assert!(supervisor.consecutive_restarts() <= config.max_consecutive_restarts);
+        if let SupervisorState::Restarting { until_ms } = supervisor.state() {
+            assert!(until_ms.saturating_sub(now) <= config.backoff_max_ms);
+        }
+        last_epoch = supervisor.epoch();
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn shutdown_from_any_reachable_state_stops_within_the_grace_period_and_never_spawns_again() {
+    let config = small_config();
+    let mut supervisor = Supervisor::new(config);
+    let mut now: u64 = kani::any_where(|now: &u64| *now < 1_000);
+    for _ in 0..5 {
+        now += kani::any_where(|delta: &u64| *delta <= 10);
+        supervisor.step(now, any_input(supervisor.epoch()));
+    }
+    supervisor.step(now, SupervisorInput::Shutdown);
+    let epoch_at_shutdown = supervisor.epoch();
+    for _ in 0..3 {
+        let action = supervisor.step(now, any_input(supervisor.epoch()));
+        assert!(!matches!(action, SupervisorAction::Spawn { .. }));
+    }
+    let action = supervisor.step(now + config.shutdown_grace_ms, SupervisorInput::Tick);
+    assert!(!matches!(action, SupervisorAction::Spawn { .. }));
+    assert!(supervisor.state().is_terminal());
+    assert_eq!(supervisor.epoch(), epoch_at_shutdown);
+}
+
+#[kani::proof]
+fn backoff_never_overflows() {
+    let config = SupervisorConfig {
+        backoff_base_ms: kani::any(),
+        backoff_max_ms: kani::any(),
+        ..small_config()
+    };
+    let delay = config.backoff_ms(kani::any());
+    assert!(delay <= config.backoff_max_ms);
+}
+
+const DECODE_LEN: usize = 14;
+
+#[kani::proof]
+#[kani::unwind(16)]
+fn the_frame_decoder_never_panics_or_reads_past_its_input() {
+    let bytes: [u8; DECODE_LEN] = kani::any();
+    let len: usize = kani::any_where(|len: &usize| *len <= DECODE_LEN);
+    let input = &bytes[..len];
+    if let Ok(Some((frame, used))) = decode_frame(input) {
+        assert!(used <= input.len());
+        assert_eq!(used, HEADER_LEN + frame.payload.len());
+        assert!(frame.payload.len() <= MAX_PAYLOAD_LEN);
+    }
+}
+
+const MESSAGE_LEN: usize = 22;
+
+#[kani::proof]
+#[kani::unwind(24)]
+fn engine_message_decoding_never_panics_and_allocates_at_most_its_input() {
+    let bytes: [u8; MESSAGE_LEN] = kani::any();
+    let len: usize = kani::any_where(|len: &usize| *len <= MESSAGE_LEN);
+    let payload = &bytes[..len];
+    if let Ok(stamped) = EngineMessage::decode(kani::any(), payload)
+        && let EngineMessage::NavigationCommitted { url, .. } = stamped.value
+    {
+        assert!(url.len() <= payload.len());
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(24)]
+fn shell_message_decoding_never_panics_and_allocates_at_most_its_input() {
+    let bytes: [u8; MESSAGE_LEN] = kani::any();
+    let len: usize = kani::any_where(|len: &usize| *len <= MESSAGE_LEN);
+    let payload = &bytes[..len];
+    if let Ok(ShellMessage::Command {
+        command: Command::Navigate { url, .. },
+        ..
+    }) = ShellMessage::decode(kani::any(), payload)
+    {
+        assert!(url.len() <= payload.len());
+    }
+}
