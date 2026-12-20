@@ -67,8 +67,8 @@ Phase 1 ships the transport in `crates/ardia-engine-ipc`:
 
 | OS | Channel | Why |
 |---|---|---|
-| macOS, Linux | `socketpair(AF_UNIX, SOCK_STREAM)`; the child's end becomes its stdin and stdout (`EngineProcess::spawn`) | Private by construction (no path, no listener, nothing another process can connect to); later carries file descriptors with `SCM_RIGHTS` for DMA-BUF planes and shared memory. |
-| Windows | Anonymous pipes on the child's stdin and stdout | Private handles inherited by one child. Phase 3 moves to a named pipe created with a per-launch random name and a DACL for the current user only, so `DuplicateHandle` targets can be exchanged. |
+| macOS, Linux | `socketpair(AF_UNIX, SOCK_STREAM)`; the child's end becomes its stdin only, and the engine reads and writes that one socket (`engine_side_channel`). Its stdout and stderr stay free for logs | Private by construction (no path, no listener, nothing another process can connect to). Anything the engine or a library prints to stdout can't corrupt the stream. Later carries file descriptors with `SCM_RIGHTS` for DMA-BUF planes and shared memory. |
+| Windows | Anonymous pipes on the child's stdin and stdout | Private handles inherited by one child, but anything the engine prints to stdout corrupts the stream until phase 3 moves to a named pipe. That pipe gets a per-launch random name and a DACL for the current user only, so `DuplicateHandle` targets can be exchanged. |
 
 Framing (`frame.rs`) is length-prefixed binary, little-endian:
 
@@ -110,7 +110,8 @@ fn current_epoch(&self) -> EngineEpoch;
 
 There is no `send_and_wait`, no future to block on and no lock. `submit_command` is a `try_send` into a bounded
 queue; a full queue returns `BackpressureError::Full(command)` at once, with the command handed back, and the UI
-decides (coalesce a resize, show a busy state, retry next frame). `poll_events` drains at most `budget` events with
+decides (coalesce a resize, show a busy state, retry next frame). A command whose encoding can't fit in one frame
+returns `BackpressureError::TooLarge(command)` before it is queued, instead of being dropped on the host's thread. `poll_events` drains at most `budget` events with
 `try_recv`, lifecycle events (`Started`, `Lost`) first and then engine events. Replies are correlated by `CommandSeq`,
 never awaited.
 
@@ -118,6 +119,10 @@ Lifecycle events travel on their own bounded channel, and the supervisor keeps a
 every tick, so a saturated event queue can delay `Started { replacing }` but never drop it. Because a new epoch's
 `Started` is queued before that engine is spawned and lifecycle drains first, it always reaches the UI before that
 epoch's `Ready`.
+
+Submitting `Close { tab }` fences that tab's surfaces. The client remembers the close's `CommandSeq` and drops any
+surface for the tab that is still in flight, until the engine acknowledges that seq or a new epoch begins. A frame the
+engine painted before it saw the close can't bring the tab back.
 
 The ast-grep rule `engine-ipc-client-blocking` rejects `recv`, `recv_timeout`, `send`, `lock`, `join`, `wait`,
 `read_exact`, `write_all` and `sleep` anywhere in `crates/ardia-engine-ipc/src/client*`; `engine-ipc-panic-allowance`
@@ -171,10 +176,12 @@ any live ─Shutdown─▶ Stopping ─Exited or Tick(grace)─▶ Kill ─▶ S
 - Liveness is any frame from the current engine; the supervisor sends a `Heartbeat` every `heartbeat_interval_ms` so an
   idle engine still answers. A `SIGSTOP`ped, deadlocked or spinning engine stops answering and is killed after
   `hang_timeout_ms`.
-- A UI that stops polling is not an engine hang. When the UI queue and the reader's overflow buffer are both full,
-  the reader waits for room in 1 ms steps and marks the engine alive on each step, because the engine's output is
-  queued behind the UI rather than missing. The wait checks a per-engine cancel flag, so tearing that engine down
-  always frees its reader, even when the UI never polls again.
+- Liveness is only ever real engine output. The reader never waits on the UI: it always goes back to the socket, so
+  heartbeat acknowledgements keep a responsive engine alive however far behind the UI is, and a frozen engine is
+  still caught while the UI isn't polling. Events the UI hasn't taken wait in a backlog of `backlog_capacity`.
+  Beyond that they are dropped and counted, and the supervisor reports the count as
+  `Overflowed { dropped }` on the lifecycle channel, so the UI knows to resync that engine's state. Because the
+  reader never blocks on the UI, killing the engine's process group always ends it with EOF.
 - Backoff doubles from `backoff_base_ms` up to `backoff_max_ms` (shift capped at 16, saturating multiply). After
   `stable_after_ms` of uninterrupted life the consecutive count resets; after `max_consecutive_restarts` crashes in a
   row the supervisor stops in `Failed` and the UI shows the engine error page instead of a restart storm.

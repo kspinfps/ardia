@@ -99,10 +99,9 @@ fn platform_spawn(mut command: Command) -> io::Result<(EngineProcess, EngineChan
     let (parent, child_end) = UnixStream::pair()?;
     bound_buffer(&parent, libc::SO_SNDBUF)?;
     bound_buffer(&child_end, libc::SO_RCVBUF)?;
-    let child_out = child_end.try_clone()?;
     command
         .stdin(Stdio::from(OwnedFd::from(child_end)))
-        .stdout(Stdio::from(OwnedFd::from(child_out)))
+        .stdout(Stdio::inherit())
         .process_group(0);
     let child = command.spawn()?;
     drop(command);
@@ -118,6 +117,27 @@ fn platform_spawn(mut command: Command) -> io::Result<(EngineProcess, EngineChan
             writer: Box::new(parent),
         },
     ))
+}
+
+#[cfg(unix)]
+pub fn engine_side_channel() -> io::Result<EngineChannel> {
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+
+    let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let reader = socket.try_clone()?;
+    Ok(EngineChannel {
+        reader: Box::new(reader),
+        writer: Box::new(socket),
+    })
+}
+
+#[cfg(windows)]
+pub fn engine_side_channel() -> io::Result<EngineChannel> {
+    Ok(EngineChannel {
+        reader: Box::new(io::stdin()),
+        writer: Box::new(io::stdout()),
+    })
 }
 
 #[cfg(unix)]

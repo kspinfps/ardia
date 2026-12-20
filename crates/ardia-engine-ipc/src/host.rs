@@ -20,6 +20,7 @@ pub struct HostConfig {
     pub supervisor: SupervisorConfig,
     pub command_capacity: usize,
     pub event_capacity: usize,
+    pub backlog_capacity: usize,
     pub writer_capacity: usize,
     pub poll_interval: Duration,
 }
@@ -30,6 +31,7 @@ impl Default for HostConfig {
             supervisor: SupervisorConfig::default(),
             command_capacity: 256,
             event_capacity: 1024,
+            backlog_capacity: 4096,
             writer_capacity: 256,
             poll_interval: Duration::from_millis(2),
         }
@@ -37,7 +39,6 @@ impl Default for HostConfig {
 }
 
 const MAX_PENDING_LIFECYCLE: usize = 256;
-const DELIVERY_RETRY: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy)]
 struct Clock {
@@ -160,7 +161,7 @@ struct Generation {
     outbox: SyncSender<Vec<u8>>,
     last_frame_ms: Arc<AtomicU64>,
     seen_frame_ms: u64,
-    cancelled: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
 }
 
 struct Driver {
@@ -276,7 +277,11 @@ impl Driver {
         let last_frame_ms = generation.last_frame_ms.load(Ordering::Acquire);
         let alive = last_frame_ms > generation.seen_frame_ms;
         generation.seen_frame_ms = last_frame_ms;
+        let dropped = generation.dropped.swap(0, Ordering::AcqRel);
         let exited = generation.process.has_exited().unwrap_or(true);
+        if dropped > 0 {
+            self.emit(epoch, EngineEvent::Overflowed { dropped });
+        }
         if alive {
             self.feed(SupervisorInput::Alive { epoch });
         }
@@ -385,14 +390,14 @@ impl Driver {
             );
         }
         let reader_name = format!("ardia-engine-reader-{}", epoch.get());
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicU64::new(0));
         let delivery = Delivery {
             epoch,
             events: self.events.clone(),
             last_frame_ms: Arc::clone(&last_frame_ms),
-            cancelled: Arc::clone(&cancelled),
+            dropped: Arc::clone(&dropped),
             clock: self.clock,
-            overflow_cap: self.config.event_capacity.max(1),
+            backlog_capacity: self.config.backlog_capacity.max(1),
         };
         if let Err(error) = thread::Builder::new().name(reader_name).spawn({
             let live = LiveThread::enter(&self.shared.io_threads);
@@ -412,12 +417,11 @@ impl Driver {
             outbox,
             last_frame_ms,
             seen_frame_ms: 0,
-            cancelled,
+            dropped,
         }
     }
 
     fn teardown(&self, generation: &mut Generation) {
-        generation.cancelled.store(true, Ordering::Release);
         if let Err(error) = generation.process.kill_tree() {
             log::warn!(
                 "engine ipc: tearing down engine epoch {} failed: {error}",
@@ -480,9 +484,9 @@ struct Delivery {
     epoch: EngineEpoch,
     events: SyncSender<Stamped<EngineEvent>>,
     last_frame_ms: Arc<AtomicU64>,
-    cancelled: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
     clock: Clock,
-    overflow_cap: usize,
+    backlog_capacity: usize,
 }
 
 impl Delivery {
@@ -491,39 +495,25 @@ impl Delivery {
             .store(self.clock.now_ms().max(1), Ordering::Release);
     }
 
-    fn flush(&self, pending: &mut VecDeque<Stamped<EngineEvent>>) -> bool {
-        while let Some(next) = pending.pop_front() {
+    fn flush(&self, backlog: &mut VecDeque<Stamped<EngineEvent>>) -> bool {
+        while let Some(next) = backlog.pop_front() {
             match self.events.try_send(next) {
                 Ok(()) => {}
-                Err(TrySendError::Disconnected(_)) => return false,
-                Err(TrySendError::Full(next)) if pending.len() < self.overflow_cap => {
-                    pending.push_front(next);
+                Err(TrySendError::Full(next)) => {
+                    backlog.push_front(next);
                     return true;
                 }
-                Err(TrySendError::Full(next)) => {
-                    if !self.wait_for_room(next) {
-                        return false;
-                    }
-                }
+                Err(TrySendError::Disconnected(_)) => return false,
             }
         }
         true
     }
 
-    fn wait_for_room(&self, mut next: Stamped<EngineEvent>) -> bool {
-        loop {
-            if self.cancelled.load(Ordering::Acquire) {
-                return false;
-            }
-            self.mark_alive();
-            match self.events.try_send(next) {
-                Ok(()) => return true,
-                Err(TrySendError::Disconnected(_)) => return false,
-                Err(TrySendError::Full(back)) => {
-                    next = back;
-                    thread::park_timeout(DELIVERY_RETRY);
-                }
-            }
+    fn hold(&self, backlog: &mut VecDeque<Stamped<EngineEvent>>, event: Stamped<EngineEvent>) {
+        if backlog.len() >= self.backlog_capacity {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+        } else {
+            backlog.push_back(event);
         }
     }
 }
@@ -531,9 +521,9 @@ impl Delivery {
 fn read_loop(reader: Box<dyn io::Read + Send>, delivery: Delivery) {
     let epoch = delivery.epoch;
     let mut frames = FrameReader::new(reader);
-    let mut pending: VecDeque<Stamped<EngineEvent>> = VecDeque::new();
+    let mut backlog: VecDeque<Stamped<EngineEvent>> = VecDeque::new();
     loop {
-        if !delivery.flush(&mut pending) {
+        if !delivery.flush(&mut backlog) {
             return;
         }
         let (kind, payload) = match frames.next_frame() {
@@ -547,9 +537,6 @@ fn read_loop(reader: Box<dyn io::Read + Send>, delivery: Delivery) {
                 return;
             }
         };
-        if delivery.cancelled.load(Ordering::Acquire) {
-            return;
-        }
         let stamped = match EngineMessage::decode(kind, &payload) {
             Ok(stamped) if stamped.epoch == epoch => stamped,
             Ok(stamped) => {
@@ -567,7 +554,7 @@ fn read_loop(reader: Box<dyn io::Read + Send>, delivery: Delivery) {
         };
         delivery.mark_alive();
         if let Some(value) = stamped.value.into_event(epoch) {
-            pending.push_back(Stamped { epoch, value });
+            delivery.hold(&mut backlog, Stamped { epoch, value });
         }
     }
 }

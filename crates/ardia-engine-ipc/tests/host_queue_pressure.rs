@@ -1,15 +1,26 @@
+#![cfg(unix)]
+
+mod common;
+
 use std::time::{Duration, Instant};
 
 use ardia_engine_ipc::{
-    Command, EngineEpoch, EngineEvent, EngineHost, EngineLaunch, HostConfig, Stamped,
+    Command, EngineClient, EngineEpoch, EngineEvent, EngineHost, HostConfig, LossReason, Stamped,
     SupervisorConfig,
 };
 
 const HANG_TIMEOUT_MS: u64 = 150;
 const SETTLE: Duration = Duration::from_millis(5);
 const DEADLINE: Duration = Duration::from_secs(10);
+const ROOMY_BACKLOG: usize = 64;
+const TIGHT_BACKLOG: usize = 2;
 
-fn config() -> HostConfig {
+#[test]
+fn reference_engine_child() {
+    common::serve_when_launched_as_the_engine();
+}
+
+fn config(backlog_capacity: usize) -> HostConfig {
     HostConfig {
         supervisor: SupervisorConfig {
             heartbeat_interval_ms: 20,
@@ -23,25 +34,27 @@ fn config() -> HostConfig {
         },
         command_capacity: 16,
         event_capacity: 1,
+        backlog_capacity,
         writer_capacity: 4,
         poll_interval: Duration::from_millis(1),
     }
 }
 
-fn start() -> (EngineHost, ardia_engine_ipc::EngineClient) {
-    let started = EngineHost::start(
-        EngineLaunch::new(env!("CARGO_BIN_EXE_ardia-engine-stub")),
-        config(),
-    );
+fn start(backlog_capacity: usize) -> (EngineHost, EngineClient) {
+    let started = EngineHost::start(common::engine_launch(), config(backlog_capacity));
     assert!(
         started.is_ok(),
         "the engine host did not start: {:?}",
         started.as_ref().err()
     );
-    let Ok(pair) = started else {
+    let Ok((host, client)) = started else {
         unreachable!("checked above")
     };
-    pair
+    assert!(
+        wait_until(|| host.engine_pid().is_some()),
+        "the engine child never started"
+    );
+    (host, client)
 }
 
 fn wait_until(mut done: impl FnMut() -> bool) -> bool {
@@ -62,10 +75,14 @@ fn navigate(tab: u64) -> Command {
     }
 }
 
+fn signal(pid: Option<u32>, signal: libc::c_int) -> bool {
+    pid.and_then(|pid| libc::pid_t::try_from(pid).ok())
+        .is_some_and(|pid| unsafe { libc::kill(pid, signal) } == 0)
+}
+
 #[test]
 fn a_ui_that_stops_polling_is_not_mistaken_for_a_hung_engine() {
-    let (host, mut client) = start();
-    assert!(wait_until(|| host.engine_pid().is_some()));
+    let (host, mut client) = start(ROOMY_BACKLOG);
     let pid = host.engine_pid();
     for tab in 1..=5 {
         assert!(client.submit_command(navigate(tab)).is_ok());
@@ -93,9 +110,56 @@ fn a_ui_that_stops_polling_is_not_mistaken_for_a_hung_engine() {
 }
 
 #[test]
-fn shutdown_frees_a_reader_waiting_on_a_ui_that_never_polls() {
-    let (host, mut client) = start();
-    assert!(wait_until(|| host.engine_pid().is_some()));
+fn a_frozen_engine_is_caught_even_while_the_ui_has_stopped_polling() {
+    let (host, mut client) = start(TIGHT_BACKLOG);
+    for tab in 1..=5 {
+        assert!(client.submit_command(navigate(tab)).is_ok());
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let frozen = host.engine_pid();
+    assert!(signal(frozen, libc::SIGSTOP), "could not freeze the engine");
+    assert!(
+        wait_until(|| host.total_restarts() == 1),
+        "a frozen engine went unnoticed because the UI was not polling"
+    );
+    assert!(wait_until(|| host
+        .engine_pid()
+        .is_some_and(|pid| Some(pid) != frozen)));
+}
+
+#[test]
+fn a_ui_that_falls_too_far_behind_is_told_how_much_it_missed() {
+    let (host, mut client) = start(TIGHT_BACKLOG);
+    for tab in 1..=6 {
+        assert!(client.submit_command(navigate(tab)).is_ok());
+    }
+    std::thread::sleep(Duration::from_millis(HANG_TIMEOUT_MS * 3));
+    assert_eq!(host.total_restarts(), 0);
+
+    let mut events: Vec<Stamped<EngineEvent>> = Vec::new();
+    let missed = |events: &[Stamped<EngineEvent>]| {
+        events
+            .iter()
+            .filter_map(|event| match event.value {
+                EngineEvent::Overflowed { dropped } if event.epoch == EngineEpoch(1) => {
+                    Some(dropped)
+                }
+                _ => None,
+            })
+            .sum::<u64>()
+    };
+    assert!(
+        wait_until(|| {
+            client.poll_events(&mut events, 64);
+            missed(&events) > 0
+        }),
+        "events were dropped without telling the UI: {events:?}"
+    );
+}
+
+#[test]
+fn shutdown_frees_every_engine_thread_while_the_ui_never_polls() {
+    let (host, mut client) = start(ROOMY_BACKLOG);
     for tab in 1..=5 {
         assert!(client.submit_command(navigate(tab)).is_ok());
     }
@@ -114,8 +178,7 @@ fn shutdown_frees_a_reader_waiting_on_a_ui_that_never_polls() {
 
 #[test]
 fn each_tab_keeps_its_own_surface_when_several_arrive_before_a_poll() {
-    let (host, mut client) = start();
-    assert!(wait_until(|| host.engine_pid().is_some()));
+    let (host, mut client) = start(ROOMY_BACKLOG);
     for tab in [1, 2] {
         assert!(
             client
@@ -150,20 +213,18 @@ fn each_tab_keeps_its_own_surface_when_several_arrive_before_a_poll() {
     drop(host);
 }
 
-#[cfg(unix)]
 #[test]
 fn a_restart_notice_survives_a_full_event_queue() {
-    let (host, mut client) = start();
-    assert!(wait_until(|| host.engine_pid().is_some()));
+    let (host, mut client) = start(ROOMY_BACKLOG);
     for tab in 1..=3 {
         assert!(client.submit_command(navigate(tab)).is_ok());
     }
     std::thread::sleep(Duration::from_millis(50));
     let first = host.engine_pid();
-    let killed = first
-        .and_then(|pid| libc::pid_t::try_from(pid).ok())
-        .is_some_and(|pid| unsafe { libc::kill(pid, libc::SIGKILL) } == 0);
-    assert!(killed, "could not kill the first engine");
+    assert!(
+        signal(first, libc::SIGKILL),
+        "could not kill the first engine"
+    );
     assert!(wait_until(
         || host.total_restarts() == 1 && host.engine_pid().is_some_and(|pid| Some(pid) != first)
     ));
@@ -180,7 +241,7 @@ fn a_restart_notice_survives_a_full_event_queue() {
         event.epoch == EngineEpoch(2)
             && event.value
                 == EngineEvent::Started {
-                    replacing: Some(ardia_engine_ipc::LossReason::Crashed),
+                    replacing: Some(LossReason::Crashed),
                 }
     });
     let ready = events

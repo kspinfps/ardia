@@ -60,6 +60,7 @@ pub enum EngineEvent {
     Started { replacing: Option<LossReason> },
     Ready,
     Lost { reason: LossReason },
+    Overflowed { dropped: u64 },
     CommandAck { seq: u64 },
     NavigationCommitted { tab: u64, url: String },
     Surface(SurfaceFrame),
@@ -111,6 +112,23 @@ fn framed(kind: u8, out: &Out) -> Result<Vec<u8>, EncodeError> {
     let mut bytes = Vec::new();
     encode_frame(kind, &out.bytes, &mut bytes)?;
     Ok(bytes)
+}
+
+const COMMAND_HEADER_LEN: usize = 8 + 1;
+
+impl Command {
+    pub fn encoded_len(&self) -> usize {
+        COMMAND_HEADER_LEN
+            + match self {
+                Command::Navigate { url, .. } => 8 + 4 + url.len(),
+                Command::Resize { .. } => 8 + 4 + 4 + 4,
+                Command::Close { .. } => 8,
+            }
+    }
+
+    pub fn fits_in_a_frame(&self) -> bool {
+        self.encoded_len() <= MAX_PAYLOAD_LEN
+    }
 }
 
 impl ShellMessage {
@@ -334,6 +352,61 @@ mod tests {
                     epoch: EngineEpoch(5),
                     value: message
                 })
+            );
+        }
+    }
+
+    #[test]
+    fn fits_in_a_frame_agrees_with_encoding_at_the_cap() {
+        let overhead = Command::Navigate {
+            tab: 1,
+            url: String::new(),
+        }
+        .encoded_len();
+        for len in [
+            0,
+            MAX_PAYLOAD_LEN - overhead - 1,
+            MAX_PAYLOAD_LEN - overhead,
+            MAX_PAYLOAD_LEN - overhead + 1,
+        ] {
+            let command = Command::Navigate {
+                tab: 1,
+                url: "a".repeat(len),
+            };
+            let encoded = ShellMessage::Command {
+                seq: 1,
+                command: command.clone(),
+            }
+            .to_frame();
+            assert_eq!(
+                command.fits_in_a_frame(),
+                encoded.is_ok(),
+                "url of {len} bytes"
+            );
+            if let Ok(frame) = encoded {
+                assert_eq!(
+                    frame.len(),
+                    crate::frame::HEADER_LEN + command.encoded_len()
+                );
+            }
+        }
+        for command in [
+            Command::Resize {
+                tab: 1,
+                width: 2,
+                height: 3,
+                scale_bits: 4,
+            },
+            Command::Close { tab: 1 },
+        ] {
+            let encoded = ShellMessage::Command {
+                seq: 1,
+                command: command.clone(),
+            }
+            .to_frame();
+            assert_eq!(
+                encoded.map(|frame| frame.len()),
+                Ok(crate::frame::HEADER_LEN + command.encoded_len())
             );
         }
     }

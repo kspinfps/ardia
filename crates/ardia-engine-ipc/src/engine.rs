@@ -5,6 +5,7 @@ use ardia_platform::OsKind;
 use crate::epoch::EngineEpoch;
 use crate::frame::{FrameReader, ReadError};
 use crate::message::{Command, EngineMessage, ShellMessage};
+use crate::process::{EPOCH_ENV, EngineChannel, engine_side_channel};
 use crate::surface::SurfaceHandle;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +71,45 @@ impl<W: Write> EngineEndpoint<W> {
             handle,
         }
     }
+}
+
+#[derive(Debug)]
+pub enum ReferenceEngineError {
+    MissingEpoch,
+    Channel(io::Error),
+    Serve(ReadError),
+}
+
+impl std::fmt::Display for ReferenceEngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReferenceEngineError::MissingEpoch => {
+                write!(f, "{EPOCH_ENV} must name the epoch the shell assigned")
+            }
+            ReferenceEngineError::Channel(error) => {
+                write!(f, "opening the shell channel failed: {error}")
+            }
+            ReferenceEngineError::Serve(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ReferenceEngineError {}
+
+pub fn assigned_epoch() -> Option<EngineEpoch> {
+    std::env::var(EPOCH_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&value| value > 0)
+        .map(EngineEpoch)
+}
+
+pub fn run_reference_engine() -> Result<ServeEnd, ReferenceEngineError> {
+    let epoch = assigned_epoch().ok_or(ReferenceEngineError::MissingEpoch)?;
+    let EngineChannel { reader, writer } =
+        engine_side_channel().map_err(ReferenceEngineError::Channel)?;
+    serve_reference_engine(epoch, reader, io::BufWriter::new(writer))
+        .map_err(ReferenceEngineError::Serve)
 }
 
 pub fn serve_reference_engine<R: Read, W: Write>(

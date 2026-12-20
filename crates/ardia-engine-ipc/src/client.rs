@@ -16,6 +16,7 @@ pub struct CommandSeq(pub u64);
 pub enum BackpressureError {
     Full(Command),
     Disconnected(Command),
+    TooLarge(Command),
 }
 
 impl std::fmt::Display for BackpressureError {
@@ -23,6 +24,11 @@ impl std::fmt::Display for BackpressureError {
         match self {
             BackpressureError::Full(_) => write!(f, "the engine command queue is full"),
             BackpressureError::Disconnected(_) => write!(f, "the engine host has stopped"),
+            BackpressureError::TooLarge(_) => write!(
+                f,
+                "the command does not fit in one {} byte engine frame",
+                crate::frame::MAX_PAYLOAD_LEN
+            ),
         }
     }
 }
@@ -51,6 +57,13 @@ pub(crate) struct HostSide {
     pub(crate) published_epoch: Arc<AtomicU64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClosingTab {
+    tab: u64,
+    seq: CommandSeq,
+    epoch: EngineEpoch,
+}
+
 pub struct EngineClient {
     commands: SyncSender<OutboundCommand>,
     events: Receiver<Stamped<EngineEvent>>,
@@ -58,6 +71,7 @@ pub struct EngineClient {
     published_epoch: Arc<AtomicU64>,
     fence: EpochFence,
     surface: SurfaceSlot,
+    closing: Vec<ClosingTab>,
     next_seq: u64,
     dropped_stale_total: u64,
     host_thread: Option<Thread>,
@@ -75,6 +89,7 @@ pub(crate) fn connect(command_capacity: usize, event_capacity: usize) -> (Engine
         published_epoch: Arc::clone(&published_epoch),
         fence: EpochFence::default(),
         surface: SurfaceSlot::default(),
+        closing: Vec::new(),
         next_seq: 1,
         dropped_stale_total: 0,
         host_thread: None,
@@ -96,6 +111,9 @@ impl EngineClient {
     }
 
     pub fn submit_command(&mut self, command: Command) -> Result<CommandSeq, BackpressureError> {
+        if !command.fits_in_a_frame() {
+            return Err(BackpressureError::TooLarge(command));
+        }
         let seq = CommandSeq(self.next_seq);
         let closing = match command {
             Command::Close { tab } => Some(tab),
@@ -105,6 +123,9 @@ impl EngineClient {
             Ok(()) => {
                 if let Some(tab) = closing {
                     self.surface.forget(tab);
+                    let epoch = EngineEpoch(self.published_epoch.load(Ordering::Acquire))
+                        .max(self.fence.current());
+                    self.closing.push(ClosingTab { tab, seq, epoch });
                 }
                 self.next_seq = self.next_seq.wrapping_add(1).max(1);
                 if let Some(host_thread) = &self.host_thread {
@@ -146,6 +167,8 @@ impl EngineClient {
                 }
             }
         }
+        let current = self.fence.current();
+        self.closing.retain(|closing| closing.epoch >= current);
         self.dropped_stale_total = self
             .dropped_stale_total
             .saturating_add(summary.dropped_stale as u64);
@@ -160,7 +183,11 @@ impl EngineClient {
     ) {
         if let EngineEvent::Surface(frame) = stamped.value {
             let before = self.fence.current();
-            if self.surface.offer(&mut self.fence, frame) {
+            let closed = self
+                .closing
+                .iter()
+                .any(|closing| closing.tab == frame.tab && closing.epoch == frame.epoch);
+            if !closed && self.surface.offer(&mut self.fence, frame) {
                 summary.surface_updated = true;
                 summary.epoch_advanced |= self.fence.current() != before;
                 summary.delivered += 1;
@@ -172,6 +199,11 @@ impl EngineClient {
         let verdict = self.fence.admit(stamped.epoch);
         if verdict.admitted() {
             summary.epoch_advanced |= !matches!(verdict, FenceVerdict::Current);
+            if let EngineEvent::CommandAck { seq } = stamped.value {
+                self.closing.retain(|closing| {
+                    closing.seq != CommandSeq(seq) || closing.epoch != stamped.epoch
+                });
+            }
             out.push(stamped);
             summary.delivered += 1;
         } else {
@@ -327,6 +359,69 @@ mod tests {
         assert!(!summary.surface_updated);
         assert_eq!(client.latest_surface_frame(1), None);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_surface_queued_before_a_tab_closed_never_brings_it_back() {
+        let (mut client, host) = connect(4, 16);
+        host.published_epoch.store(1, Ordering::Release);
+        let surface = |frame_seq: u64| SurfaceFrame {
+            epoch: EngineEpoch(1),
+            tab: 7,
+            frame_seq,
+            handle: SurfaceHandle::MacOsCaContext {
+                context_id: 7,
+                width: 10,
+                height: 10,
+                scale_bits: 1.0f32.to_bits(),
+            },
+        };
+        let send = |value: EngineEvent| {
+            host.events
+                .try_send(Stamped {
+                    epoch: EngineEpoch(1),
+                    value,
+                })
+                .is_ok()
+        };
+        assert!(send(EngineEvent::Surface(surface(1))));
+        let mut out = Vec::new();
+        client.poll_events(&mut out, 16);
+        assert_eq!(client.latest_surface_frame(7), Some(surface(1)));
+
+        let close = client.submit_command(Command::Close { tab: 7 });
+        assert!(close.is_ok());
+        assert_eq!(client.latest_surface_frame(7), None);
+        assert!(send(EngineEvent::Surface(surface(2))));
+        client.poll_events(&mut out, 16);
+        assert_eq!(
+            client.latest_surface_frame(7),
+            None,
+            "a surface the engine sent before the close re-opened the tab"
+        );
+
+        let Ok(CommandSeq(seq)) = close else {
+            unreachable!("checked above")
+        };
+        assert!(send(EngineEvent::CommandAck { seq }));
+        assert!(send(EngineEvent::Surface(surface(3))));
+        client.poll_events(&mut out, 16);
+        assert_eq!(client.latest_surface_frame(7), Some(surface(3)));
+    }
+
+    #[test]
+    fn a_command_too_large_for_a_frame_is_refused_up_front() {
+        let (mut client, host) = connect(4, 4);
+        let huge = Command::Navigate {
+            tab: 1,
+            url: "a".repeat(crate::frame::MAX_PAYLOAD_LEN),
+        };
+        assert_eq!(
+            client.submit_command(huge.clone()),
+            Err(BackpressureError::TooLarge(huge))
+        );
+        assert!(host.commands.try_recv().is_err());
+        assert_eq!(client.submit_command(navigate(1)), Ok(CommandSeq(1)));
     }
 
     #[test]

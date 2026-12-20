@@ -1,10 +1,12 @@
 #![cfg(unix)]
 
+mod common;
+
 use std::time::{Duration, Instant};
 
 use ardia_engine_ipc::{
-    BackpressureError, Command, EngineEpoch, EngineEvent, EngineHost, EngineLaunch, HostConfig,
-    LossReason, Stamped, SupervisorConfig,
+    BackpressureError, Command, EngineEpoch, EngineEvent, EngineHost, HostConfig, LossReason,
+    Stamped, SupervisorConfig,
 };
 
 const TICK: Duration = Duration::from_micros(8_333);
@@ -30,6 +32,7 @@ fn config() -> HostConfig {
         },
         command_capacity: 16,
         event_capacity: 1_024,
+        backlog_capacity: 4_096,
         writer_capacity: 4,
         poll_interval: Duration::from_millis(1),
     }
@@ -68,9 +71,14 @@ enum Phase {
 }
 
 #[test]
+fn reference_engine_child() {
+    common::serve_when_launched_as_the_engine();
+}
+
+#[test]
 fn sigstop_engine_freeze_immunity() {
     run_as_ui_thread();
-    let launch = EngineLaunch::new(env!("CARGO_BIN_EXE_ardia-engine-stub"));
+    let launch = common::engine_launch();
     let started = EngineHost::start(launch, config());
     assert!(
         started.is_ok(),
@@ -122,6 +130,9 @@ fn sigstop_engine_freeze_immunity() {
                 }
                 Err(BackpressureError::Disconnected(_)) => {
                     unreachable!("the host stopped mid-test")
+                }
+                Err(BackpressureError::TooLarge(_)) => {
+                    unreachable!("a {} byte navigation fits in one frame", long_url.len())
                 }
             }
         }
