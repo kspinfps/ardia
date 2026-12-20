@@ -70,6 +70,7 @@ pub mod text_fragment;
 pub mod tidy;
 pub mod tile_letters;
 pub mod unread;
+pub mod window_fit;
 pub mod windows;
 pub mod zoom;
 
