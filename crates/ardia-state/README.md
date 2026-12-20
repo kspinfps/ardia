@@ -8,7 +8,7 @@ RUSTC_WRAPPER='' cargo kani -p ardia-state -Z stubbing --target-dir "$CARGO_TARG
 RUSTFLAGS='--edition=2024 -Copt-level=1' kani --target-dir "$CARGO_TARGET_DIR" --output-format terse crates/ardia-state/proofs/unload.rs
 ```
 
-The Cargo command runs 23 harnesses. Append `--harness pair_shares` to select one. Keep unwinding assertions enabled. For a failing assertion, append `-Z concrete-playback --concrete-playback print` and check the input against native Rust.
+The Cargo command runs 28 harnesses. Append `--harness pair_shares` to select one. Keep unwinding assertions enabled. For a failing assertion, append `-Z concrete-playback --concrete-playback print` and check the input against native Rust.
 
 - Sidebar checks vary all surviving subsets of three selected rows. Window adoption checks all three-position orders of unsuitable, fallback and matching windows.
 - Split proofs cover arbitrary pairs, invalid three-pane sizes, extreme values, three-pane combinations of 1 and 2, and resizing a pane or stack.
@@ -23,6 +23,7 @@ The Cargo command runs 23 harnesses. Append `--harness pair_shares` to select on
 - `moving_tabs_across_windows_never_drops_or_orphans_a_group` checks the production carry plan (`group_carry::carry_plan`) for every three-group forest over four tabs, with arbitrary moved and arrived tab sets. A group lands in the new window exactly when every one of its tabs arrived, it keeps its parent only when that parent lands too, and a landed child stays inside its landed parent. `cargo test -p ardia-state --test integration group_window_moves` walks every route that moves tabs between windows (group menu, new window, tear-off, Move to Window, drag at each landing, Merge All Windows) over 2,600 window layouts.
 - The family index that answers a deselection without walking every tab is checked against the original whole-tab scan by `cargo test -p ardia-state --lib deselected`. The test runs every four-step mix of deselections, closes, reopens with the same id, new tabs, pin key and profile changes (including encoded profile ids) and title edits.
 
+- Agent tab forks (`agent_forks`) check that the fork rule refuses every private source and admits only a Peek-free tab with a page in a normal window or Little Ardia, and that over an arbitrary recorded fork among three tab ids a tab never recorded as a clone is never closable or released, releasing a connection takes exactly its tethered clone, recording refuses a clone of itself or a known tab, and closing a source unlinks it while closing a clone forgets it. `cargo test -p ardia-state --lib agent_forks` walks every three-step mix of records, closes, releases and close sweeps, and checks on a real store that a background fork in every layout of up to two windows with three tabs keeps focus, every active tab and its source unchanged.
 The standalone command runs the twenty-third proof. It includes the production group unload decision with a model of one window, one visible pane and two group members. It varies tab availability, collapsed state and both minus-button modes. The single-element set checks that only one tab is visible.
 
 ## Desktop lifecycles

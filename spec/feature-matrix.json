@@ -15,6 +15,13 @@
       "iphone": "shared",
       "android": "shared"
     },
+    "agent-tab-fork": {
+      "title": "Agent background tab fork (tabs.clone)",
+      "core": "ardia-state",
+      "desktop": "shared",
+      "iphone": "desktop-only:control-socket",
+      "android": "desktop-only:control-socket"
+    },
     "air-traffic-control": {
       "title": "Air Traffic Control link routing",
       "core": "ardia-browsing-core",
