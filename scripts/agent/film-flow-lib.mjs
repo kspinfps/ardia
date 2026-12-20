@@ -11,6 +11,7 @@ import { installedCopy } from "../lib/launchservices.mjs";
 import { appStatus, resolveSha } from "./warm-main-lib.mjs";
 
 export const DEFAULT_FPS = 60;
+export const HIGH_FPS = 120;
 export const CONTROL_PROTOCOL = 4;
 export const SOCKET_NAME = "ArdiaControl.sock";
 export const MAX_DATA_DIR_BYTES = 82;
@@ -42,6 +43,7 @@ const holdSwipeBack = (label) => [
 ];
 
 const MEDIA_PAGE = new URL("./film-flow-media.html", import.meta.url).href;
+const FORK_PAGE = new URL("./film-flow-fork.html", import.meta.url).href;
 const tabListAt = { x: 130, y: 360 };
 const listStep = (phase, dy) => ({ type: "scroll", native: true, ...tabListAt, dx: 0, dy, phase });
 const scrollTabList = (label) => [
@@ -512,6 +514,55 @@ export const SCENARIOS = Object.freeze({
       { label: "scrolling", atSec: 6.3 },
       { label: "held", atSec: 8.0 },
       { label: "resumed", atSec: 10.5 },
+    ],
+  },
+  "tab-clone": {
+    name: "tab-clone",
+    description: "An agent forks the person's scrolled tab and clicks in its copy: tabs.clone keeps the person's tab active and untouched while the copy carries the same session storage and scroll; before, tabs.duplicate took over the person's view",
+    route: "ardia://newtab",
+    fps: HIGH_FPS,
+    window: "main",
+    seed: {
+      sidebarOpen: true,
+      settings: { tabLayout: "sidebar", addressBar: "toolbar" },
+      env: {},
+    },
+    actions: [
+      { type: "wait", ms: 1200, label: "settle-start" },
+      { type: "rpc", method: "new_tab", params: { url: FORK_PAGE }, saveAs: "page", label: "open-page" },
+      { type: "wait", ms: 1500, label: "settle-page" },
+      {
+        type: "rpc",
+        method: "input",
+        params: {
+          actions: [
+            { type: "scroll", x: 700, y: 420, dx: 0, dy: -900, phase: "began" },
+            { type: "scroll", x: 700, y: 420, dx: 0, dy: -900, phase: "changed" },
+            { type: "scroll", x: 700, y: 420, dx: 0, dy: 0, phase: "ended" },
+          ],
+        },
+        label: "person-scrolls",
+      },
+      { type: "wait", ms: 1000, label: "settle-scrolled", capture: "scrolled" },
+      {
+        type: "rpc",
+        method: "tabs.clone",
+        params: { tab: "$page.tab" },
+        fallback: { method: "tabs.duplicate", params: { tab: "$page.tab" }, alias: { tabId: "id" } },
+        saveAs: "fork",
+        label: "agent-forks",
+      },
+      { type: "wait", ms: 1500, label: "settle-forked", capture: "forked" },
+      { type: "rpc", method: "tabs.click", params: { tab: "$fork.tabId", x: 1100, y: 640, force: true }, label: "agent-clicks-copy" },
+      { type: "wait", ms: 1500, label: "settle-acted", capture: "acted" },
+      { type: "rpc", method: "activate_tab", params: { tab: "$fork.tabId" }, label: "reveal-copy" },
+      { type: "wait", ms: 1500, label: "settle-revealed", capture: "revealed" },
+    ],
+    keyframes: [
+      { label: "scrolled", atSec: 4.2 },
+      { label: "forked", atSec: 5.8 },
+      { label: "acted", atSec: 7.3 },
+      { label: "revealed", atSec: 8.8 },
     ],
   },
 });
@@ -1278,6 +1329,17 @@ export function makeBadgePng(text, { bg = [20, 20, 24, 224], fg = [255, 255, 255
   ]);
 }
 
+export async function requestWithFallback(client, nextId, action, params, saved) {
+  try {
+    return await client.request(nextId(), action.method, params);
+  } catch (error) {
+    if (!action.fallback) throw error;
+    const answer = await client.request(nextId(), action.fallback.method, resolveActionParams(action.fallback.params ?? {}, saved));
+    const aliased = Object.entries(action.fallback.alias ?? {}).map(([to, from]) => [to, answer?.[from]]);
+    return { ...answer, ...Object.fromEntries(aliased), fellBackTo: action.fallback.method };
+  }
+}
+
 export function resolveActionParams(value, saved) {
   if (typeof value === "string" && value.startsWith("$")) {
     const [key, ...path] = value.slice(1).split(".");
@@ -1644,7 +1706,7 @@ async function runSide({ side, actions, syncAnchor, windowKind, timeoutSeconds, 
         if (checkMotion && action.motionMs) {
           motions.push({ label: action.label, startMs: deps.now(), durationMs: action.motionMs });
         }
-        const result = await client.request(seq++, action.method, params);
+        const result = await requestWithFallback(client, () => seq++, action, params, saved);
         if (action.saveAs) saved[action.saveAs] = result;
       }
     }
