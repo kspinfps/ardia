@@ -113,7 +113,7 @@ fn a_tethered_clone_closes_with_its_connection_and_outlives_its_source() {
     assert!(open_tab(&r, &copy));
     r.app
         .dispatch_action(Action::CloseTabs {
-            tabs: vec![source.clone()],
+            tabs: vec![source],
             last_closes_window: false,
         })
         .unwrap();
