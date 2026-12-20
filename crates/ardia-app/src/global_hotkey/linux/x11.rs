@@ -19,6 +19,7 @@ const NUM_LOCK: u16 = 16;
 const SUPER: u16 = 64;
 const LOCK_STATES: [u16; 4] = [0, LOCK, NUM_LOCK, LOCK | NUM_LOCK];
 const CHORD_MASK: u16 = SHIFT | CONTROL | ALT | SUPER;
+const CORE_GROUP_COLUMNS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Grab {
@@ -74,6 +75,7 @@ pub fn find_keycode(
     let at_level = |level: usize| {
         rows().find_map(|(row, syms)| {
             syms.iter()
+                .take(CORE_GROUP_COLUMNS)
                 .skip(level)
                 .step_by(2)
                 .any(|sym| same_symbol(*sym, wanted))
@@ -302,7 +304,7 @@ mod tests {
 
     #[test]
     fn a_symbol_in_a_secondary_layout_group_is_found() {
-        let us_then_russian = [0x64, 0x44, 0x64, 0x44, 0x06C4, 0x06E4, 0, 0];
+        let us_then_russian = [0x64, 0x44, 0x06C4, 0x06E4, 0, 0, 0, 0];
         assert_eq!(
             find_keycode(&us_then_russian, 8, 40, 0x06C4),
             Some((40, false)),
@@ -316,6 +318,17 @@ mod tests {
             find_keycode(&us_then_russian, 8, 40, 0x64),
             Some((40, false))
         );
+    }
+
+    #[test]
+    fn a_symbol_that_needs_alt_gr_is_never_grabbed_as_the_plain_key() {
+        let euro_on_e = [0x65, 0x45, 0x65, 0x45, 0x20AC, 0x20AC, 0, 0];
+        assert_eq!(
+            find_keycode(&euro_on_e, 8, 26, 0x20AC),
+            None,
+            "Ctrl+\u{20ac} must not register as Ctrl+E"
+        );
+        assert_eq!(find_keycode(&euro_on_e, 8, 26, 0x65), Some((26, false)));
     }
 
     #[test]
