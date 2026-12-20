@@ -531,18 +531,7 @@ export const SCENARIOS = Object.freeze({
       { type: "wait", ms: 1200, label: "settle-start" },
       { type: "rpc", method: "new_tab", params: { url: FORK_PAGE }, saveAs: "page", label: "open-page" },
       { type: "wait", ms: 1500, label: "settle-page" },
-      {
-        type: "rpc",
-        method: "input",
-        params: {
-          actions: [
-            { type: "scroll", x: 700, y: 420, dx: 0, dy: -900, phase: "began" },
-            { type: "scroll", x: 700, y: 420, dx: 0, dy: -900, phase: "changed" },
-            { type: "scroll", x: 700, y: 420, dx: 0, dy: 0, phase: "ended" },
-          ],
-        },
-        label: "person-scrolls",
-      },
+      { type: "rpc", method: "tabs.input", params: { tab: "$page.tab", action: "wheel", x: 540, y: 400, deltaX: 0, deltaY: 900 }, label: "person-scrolls" },
       { type: "wait", ms: 1000, label: "settle-scrolled", capture: "scrolled" },
       {
         type: "rpc",
@@ -553,7 +542,8 @@ export const SCENARIOS = Object.freeze({
         label: "agent-forks",
       },
       { type: "wait", ms: 1500, label: "settle-forked", capture: "forked" },
-      { type: "rpc", method: "tabs.click", params: { tab: "$fork.tabId", x: 1100, y: 640, force: true }, label: "agent-clicks-copy" },
+      { type: "rpc", method: "tabs.hold", params: { session: "film", tabs: ["$fork.tabId"], live: true }, label: "agent-holds-copy" },
+      { type: "rpc", method: "tabs.input", params: { tab: "$fork.tabId", action: "click", x: 939, y: 677 }, label: "agent-clicks-copy" },
       { type: "wait", ms: 1500, label: "settle-acted", capture: "acted" },
       { type: "rpc", method: "activate_tab", params: { tab: "$fork.tabId" }, label: "reveal-copy" },
       { type: "wait", ms: 1500, label: "settle-revealed", capture: "revealed" },
