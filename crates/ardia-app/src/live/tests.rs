@@ -1133,14 +1133,26 @@ fn disconnecting_a_source_from_the_ui_thread_leaves_the_keychain_to_a_worker() {
     }));
     connected_notion(&hub);
     let keychain_busy = hub.account_writes.lock();
-    hub.command(LiveCommand::Disconnect {
-        source: LiveSourceId::Notion,
+    let (returned, answered) = std::sync::mpsc::channel();
+    let ui = Arc::clone(&hub);
+    let ui_thread = std::thread::spawn(move || {
+        ui.command(LiveCommand::Disconnect {
+            source: LiveSourceId::Notion,
+        });
+        let _ = returned.send(());
     });
+    assert!(
+        answered
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok(),
+        "the command returns while the keychain is busy"
+    );
     assert!(
         hub.secrets.get("mock:notion").is_some(),
         "the command returns before the keychain is touched"
     );
     drop(keychain_busy);
+    ui_thread.join().expect("the UI caller returns");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while hub.secrets.get("mock:notion").is_some()
         || hub.snapshot().accounts.contains_key(&LiveSourceId::Notion)
