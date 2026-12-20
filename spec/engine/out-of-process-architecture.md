@@ -116,9 +116,11 @@ returns `BackpressureError::TooLarge(command)` before it is queued, instead of b
 never awaited.
 
 Lifecycle events travel on their own bounded channel, and the supervisor keeps any that don't fit and retries them on
-every tick, so a saturated event queue can delay `Started { replacing }` but never drop it. Because a new epoch's
-`Started` is queued before that engine is spawned and lifecycle drains first, it always reaches the UI before that
-epoch's `Ready`.
+every tick, so a saturated event queue can delay `Started { replacing }` but never drop it. The supervisor queues an
+epoch's `Started` before it wires that engine's reader. The client also holds back any engine event from an epoch
+whose `Started` it hasn't delivered yet, re-checking the lifecycle channel at once. Two independent channels can't
+order themselves, so this hold is what guarantees `Started` reaches the UI before that epoch's `Ready` or any other
+event. An event whose `Started` never arrives is dropped as stale once a newer engine is announced.
 
 The supervisor only takes commands off the client's queue while an engine is `Starting` or `Running`. During a
 restart backoff they stay queued and go to the replacement once it is spawned. A backoff long enough to fill the queue
@@ -180,12 +182,16 @@ any live ─Shutdown─▶ Stopping ─Exited or Tick(grace)─▶ Kill ─▶ S
 - Liveness is any frame from the current engine; the supervisor sends a `Heartbeat` every `heartbeat_interval_ms` so an
   idle engine still answers. A `SIGSTOP`ped, deadlocked or spinning engine stops answering and is killed after
   `hang_timeout_ms`.
-- Liveness is only ever real engine output. The reader never waits on the UI: it always goes back to the socket, so
-  heartbeat acknowledgements keep a responsive engine alive however far behind the UI is, and a frozen engine is
-  still caught while the UI isn't polling. Events the UI hasn't taken wait in a backlog of `backlog_capacity`.
-  Beyond that they are dropped and counted, and the supervisor reports the count as
-  `Overflowed { dropped }` on the lifecycle channel, so the UI knows to resync that engine's state. Because the
-  reader never blocks on the UI, killing the engine's process group always ends it with EOF.
+- Liveness is only ever real engine output. Each engine has an intake thread that only reads the socket and never
+  waits on the UI, so heartbeat acknowledgements keep a responsive engine alive however far behind the UI is, and a
+  frozen engine is still caught while the UI isn't polling. A separate delivery thread moves events from a bounded
+  backlog of `backlog_capacity` into the UI queue. It sleeps while the backlog is empty and retries in 1 ms steps
+  only while the UI queue is full, so a UI that starts polling drains the backlog at once instead of one event per
+  engine heartbeat.
+  Events that don't fit in the backlog are dropped and counted, and the supervisor reports the count as
+  `Overflowed { dropped }` on the lifecycle channel, so the UI knows to resync that engine's state. Killing the
+  engine's process group ends its intake with EOF, and teardown sets a cancel flag that ends its delivery even when
+  the UI never polls again.
 - Backoff doubles from `backoff_base_ms` up to `backoff_max_ms` (shift capped at 16, saturating multiply). After
   `stable_after_ms` of uninterrupted life the consecutive count resets; after `max_consecutive_restarts` crashes in a
   row the supervisor stops in `Failed` and the UI shows the engine error page instead of a restart storm.

@@ -72,6 +72,8 @@ pub struct EngineClient {
     fence: EpochFence,
     surface: SurfaceSlot,
     closing: Vec<ClosingTab>,
+    announced: EngineEpoch,
+    held: Option<Stamped<EngineEvent>>,
     next_seq: u64,
     dropped_stale_total: u64,
     host_thread: Option<Thread>,
@@ -90,6 +92,8 @@ pub(crate) fn connect(command_capacity: usize, event_capacity: usize) -> (Engine
         fence: EpochFence::default(),
         surface: SurfaceSlot::default(),
         closing: Vec::new(),
+        announced: EngineEpoch::NONE,
+        held: None,
         next_seq: 1,
         dropped_stale_total: 0,
         host_thread: None,
@@ -151,21 +155,27 @@ impl EngineClient {
                 .observe(EngineEpoch(self.published_epoch.load(Ordering::Acquire))),
             ..PollSummary::default()
         };
+        self.drain_lifecycle(out, &mut summary, budget);
         while summary.delivered + summary.dropped_stale < budget {
-            match self.lifecycle.try_recv() {
-                Ok(stamped) => self.accept(stamped, out, &mut summary),
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
-        }
-        while summary.delivered + summary.dropped_stale < budget {
-            match self.events.try_recv() {
-                Ok(stamped) => self.accept(stamped, out, &mut summary),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    summary.host_gone = true;
+            let next = match self.held.take() {
+                Some(held) => held,
+                None => match self.events.try_recv() {
+                    Ok(stamped) => stamped,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        summary.host_gone = true;
+                        break;
+                    }
+                },
+            };
+            if self.awaits_its_start(next.epoch) {
+                self.drain_lifecycle(out, &mut summary, budget);
+                if self.awaits_its_start(next.epoch) {
+                    self.held = Some(next);
                     break;
                 }
             }
+            self.accept(next, out, &mut summary);
         }
         let current = self.fence.current();
         self.closing.retain(|closing| closing.epoch >= current);
@@ -173,6 +183,24 @@ impl EngineClient {
             .dropped_stale_total
             .saturating_add(summary.dropped_stale as u64);
         summary
+    }
+
+    fn drain_lifecycle(
+        &mut self,
+        out: &mut Vec<Stamped<EngineEvent>>,
+        summary: &mut PollSummary,
+        budget: usize,
+    ) {
+        while summary.delivered + summary.dropped_stale < budget {
+            match self.lifecycle.try_recv() {
+                Ok(stamped) => self.accept(stamped, out, summary),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn awaits_its_start(&self, epoch: EngineEpoch) -> bool {
+        epoch > self.announced && epoch >= self.fence.current()
     }
 
     fn accept(
@@ -199,6 +227,9 @@ impl EngineClient {
         let verdict = self.fence.admit(stamped.epoch);
         if verdict.admitted() {
             summary.epoch_advanced |= !matches!(verdict, FenceVerdict::Current);
+            if let EngineEvent::Started { .. } = stamped.value {
+                self.announced = self.announced.max(stamped.epoch);
+            }
             if let EngineEvent::CommandAck { seq } = stamped.value {
                 self.closing.retain(|closing| {
                     closing.seq != CommandSeq(seq) || closing.epoch != stamped.epoch
@@ -236,6 +267,64 @@ mod tests {
             tab,
             url: "https://ardia.dev/".into(),
         }
+    }
+
+    fn announce(host: &HostSide, epoch: u64) {
+        assert!(
+            host.lifecycle
+                .try_send(Stamped {
+                    epoch: EngineEpoch(epoch),
+                    value: EngineEvent::Started { replacing: None },
+                })
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_engine_event_never_overtakes_its_started_notice() {
+        let (mut client, host) = connect(1, 16);
+        host.published_epoch.store(1, Ordering::Release);
+        assert!(
+            host.events
+                .try_send(Stamped {
+                    epoch: EngineEpoch(1),
+                    value: EngineEvent::Ready,
+                })
+                .is_ok()
+        );
+        let mut out = Vec::new();
+        let summary = client.poll_events(&mut out, 16);
+        assert!(
+            out.is_empty(),
+            "Ready reached the UI before Started: {out:?}"
+        );
+        assert_eq!(summary.delivered, 0);
+
+        announce(&host, 1);
+        client.poll_events(&mut out, 16);
+        let values: Vec<_> = out.iter().map(|event| event.value.clone()).collect();
+        assert_eq!(
+            values,
+            vec![EngineEvent::Started { replacing: None }, EngineEvent::Ready]
+        );
+
+        out.clear();
+        assert!(
+            host.events
+                .try_send(Stamped {
+                    epoch: EngineEpoch(2),
+                    value: EngineEvent::Ready,
+                })
+                .is_ok()
+        );
+        host.published_epoch.store(3, Ordering::Release);
+        announce(&host, 3);
+        let summary = client.poll_events(&mut out, 16);
+        assert_eq!(
+            (summary.delivered, summary.dropped_stale),
+            (1, 1),
+            "an event whose Started never came is dropped once a newer engine is announced"
+        );
     }
 
     #[test]
@@ -285,6 +374,7 @@ mod tests {
                 .is_ok()
         };
         host.published_epoch.store(1, Ordering::Release);
+        announce(&host, 1);
         assert!(send(1, EngineEvent::Ready));
         assert!(send(1, EngineEvent::CommandAck { seq: 1 }));
         let mut out = Vec::new();
@@ -295,17 +385,21 @@ mod tests {
                 summary.dropped_stale,
                 summary.epoch_advanced
             ),
-            (2, 0, true)
+            (3, 0, true)
         );
 
         host.published_epoch.store(2, Ordering::Release);
         assert!(send(1, EngineEvent::CommandAck { seq: 2 }));
-        assert!(send(
-            2,
-            EngineEvent::Started {
-                replacing: Some(crate::message::LossReason::Hung)
-            }
-        ));
+        assert!(
+            host.lifecycle
+                .try_send(Stamped {
+                    epoch: EngineEpoch(2),
+                    value: EngineEvent::Started {
+                        replacing: Some(crate::message::LossReason::Hung)
+                    },
+                })
+                .is_ok()
+        );
         assert!(send(
             1,
             EngineEvent::NavigationCommitted {
@@ -335,6 +429,7 @@ mod tests {
                 scale_bits: 1.0f32.to_bits(),
             },
         };
+        announce(&host, 1);
         assert!(
             host.events
                 .try_send(Stamped {
@@ -345,6 +440,7 @@ mod tests {
         );
         let mut out = Vec::new();
         assert!(client.poll_events(&mut out, 16).surface_updated);
+        out.clear();
         assert_eq!(client.latest_surface_frame(1), Some(surface(1, 1)));
         host.published_epoch.store(2, Ordering::Release);
         assert!(
@@ -365,6 +461,7 @@ mod tests {
     fn a_surface_queued_before_a_tab_closed_never_brings_it_back() {
         let (mut client, host) = connect(4, 16);
         host.published_epoch.store(1, Ordering::Release);
+        announce(&host, 1);
         let surface = |frame_seq: u64| SurfaceFrame {
             epoch: EngineEpoch(1),
             tab: 7,
@@ -427,6 +524,7 @@ mod tests {
     #[test]
     fn polling_stops_at_its_budget() {
         let (mut client, host) = connect(1, 16);
+        announce(&host, 1);
         for seq in 0..10 {
             assert!(
                 host.events
@@ -439,6 +537,6 @@ mod tests {
         }
         let mut out = Vec::new();
         assert_eq!(client.poll_events(&mut out, 4).delivered, 4);
-        assert_eq!(client.poll_events(&mut out, 100).delivered, 6);
+        assert_eq!(client.poll_events(&mut out, 100).delivered, 7);
     }
 }

@@ -310,3 +310,75 @@ fn a_command_submitted_during_restart_backoff_reaches_the_replacement_engine() {
         "a command accepted during the restart backoff never reached the replacement engine: {events:?}"
     );
 }
+
+#[test]
+fn queued_events_reach_a_polling_ui_without_waiting_for_more_engine_traffic() {
+    const QUIET_HEARTBEAT_MS: u64 = 3_000;
+    let mut quiet = config(ROOMY_BACKLOG);
+    quiet.supervisor.heartbeat_interval_ms = QUIET_HEARTBEAT_MS;
+    quiet.supervisor.hang_timeout_ms = QUIET_HEARTBEAT_MS * 10;
+    let (_host, mut client) = start_with(quiet);
+    for tab in 1..=5 {
+        assert!(client.submit_command(navigate(tab)).is_ok());
+    }
+    std::thread::sleep(Duration::from_millis(200));
+
+    let mut events: Vec<Stamped<EngineEvent>> = Vec::new();
+    let committed = |events: &[Stamped<EngineEvent>]| {
+        events
+            .iter()
+            .filter(|event| matches!(event.value, EngineEvent::NavigationCommitted { .. }))
+            .count()
+    };
+    let draining = Instant::now();
+    while committed(&events) < 5 && draining.elapsed() < Duration::from_millis(QUIET_HEARTBEAT_MS) {
+        client.poll_events(&mut events, 64);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        committed(&events),
+        5,
+        "queued replies trickled out one per engine frame: {:?} after {:?}",
+        events,
+        draining.elapsed()
+    );
+    assert!(
+        draining.elapsed() < Duration::from_millis(QUIET_HEARTBEAT_MS / 10),
+        "draining the queued replies took {:?}",
+        draining.elapsed()
+    );
+}
+
+#[test]
+fn every_engine_announces_itself_before_its_first_event() {
+    let (host, mut client) = start(ROOMY_BACKLOG);
+    let first = host.engine_pid();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        signal(first, libc::SIGKILL),
+        "could not kill the first engine"
+    );
+    assert!(wait_until(
+        || host.total_restarts() == 1 && host.engine_pid().is_some_and(|pid| Some(pid) != first)
+    ));
+    let mut events: Vec<Stamped<EngineEvent>> = Vec::new();
+    assert!(wait_until(|| {
+        client.poll_events(&mut events, 64);
+        events
+            .iter()
+            .any(|event| event.epoch == EngineEpoch(2) && event.value == EngineEvent::Ready)
+    }));
+    let mut seen = Vec::new();
+    for event in &events {
+        if seen.contains(&event.epoch) {
+            continue;
+        }
+        seen.push(event.epoch);
+        assert!(
+            matches!(event.value, EngineEvent::Started { .. }),
+            "epoch {:?} reached the UI before its Started: {events:?}",
+            event.epoch
+        );
+    }
+    assert!(seen.contains(&EngineEpoch(2)));
+}

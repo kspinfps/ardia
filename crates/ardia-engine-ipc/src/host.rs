@@ -39,6 +39,7 @@ impl Default for HostConfig {
 }
 
 const MAX_PENDING_LIFECYCLE: usize = 256;
+const DELIVERY_RETRY: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy)]
 struct Clock {
@@ -162,6 +163,7 @@ struct Generation {
     last_frame_ms: Arc<AtomicU64>,
     seen_frame_ms: u64,
     dropped: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
 }
 
 struct Driver {
@@ -353,10 +355,10 @@ impl Driver {
                 self.shared
                     .engine_pid
                     .store(process.id(), Ordering::Release);
-                let generation = self.wire(epoch, process, channel);
-                self.generation = Some(generation);
                 let replacing = self.last_loss.take();
                 self.emit(epoch, EngineEvent::Started { replacing });
+                let generation = self.wire(epoch, process, channel);
+                self.generation = Some(generation);
             }
             Err(error) => {
                 log::error!(
@@ -391,25 +393,42 @@ impl Driver {
                 epoch.get()
             );
         }
-        let reader_name = format!("ardia-engine-reader-{}", epoch.get());
         let dropped = Arc::new(AtomicU64::new(0));
-        let delivery = Delivery {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (backlog, pending) =
+            sync_channel::<Stamped<EngineEvent>>(self.config.backlog_capacity.max(1));
+        let intake = Intake {
             epoch,
-            events: self.events.clone(),
+            backlog,
             last_frame_ms: Arc::clone(&last_frame_ms),
             dropped: Arc::clone(&dropped),
             clock: self.clock,
-            backlog_capacity: self.config.backlog_capacity.max(1),
         };
+        let reader_name = format!("ardia-engine-reader-{}", epoch.get());
         if let Err(error) = thread::Builder::new().name(reader_name).spawn({
             let live = LiveThread::enter(&self.shared.io_threads);
             move || {
                 let _live = live;
-                read_loop(reader, delivery);
+                read_loop(reader, intake);
             }
         }) {
             log::error!(
                 "engine ipc: starting the reader for epoch {} failed: {error}",
+                epoch.get()
+            );
+        }
+        let events = self.events.clone();
+        let stop = Arc::clone(&cancelled);
+        let delivery_name = format!("ardia-engine-delivery-{}", epoch.get());
+        if let Err(error) = thread::Builder::new().name(delivery_name).spawn({
+            let live = LiveThread::enter(&self.shared.io_threads);
+            move || {
+                let _live = live;
+                deliver_loop(pending, events, stop);
+            }
+        }) {
+            log::error!(
+                "engine ipc: starting the delivery for epoch {} failed: {error}",
                 epoch.get()
             );
         }
@@ -420,10 +439,12 @@ impl Driver {
             last_frame_ms,
             seen_frame_ms: 0,
             dropped,
+            cancelled,
         }
     }
 
     fn teardown(&self, generation: &mut Generation) {
+        generation.cancelled.store(true, Ordering::Release);
         if let Err(error) = generation.process.kill_tree() {
             log::warn!(
                 "engine ipc: tearing down engine epoch {} failed: {error}",
@@ -482,52 +503,36 @@ fn write_loop(inbox: Receiver<Vec<u8>>, mut writer: Box<dyn Write + Send>) {
     }
 }
 
-struct Delivery {
+struct Intake {
     epoch: EngineEpoch,
-    events: SyncSender<Stamped<EngineEvent>>,
+    backlog: SyncSender<Stamped<EngineEvent>>,
     last_frame_ms: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
     clock: Clock,
-    backlog_capacity: usize,
 }
 
-impl Delivery {
+impl Intake {
     fn mark_alive(&self) {
         self.last_frame_ms
             .store(self.clock.now_ms().max(1), Ordering::Release);
     }
 
-    fn flush(&self, backlog: &mut VecDeque<Stamped<EngineEvent>>) -> bool {
-        while let Some(next) = backlog.pop_front() {
-            match self.events.try_send(next) {
-                Ok(()) => {}
-                Err(TrySendError::Full(next)) => {
-                    backlog.push_front(next);
-                    return true;
-                }
-                Err(TrySendError::Disconnected(_)) => return false,
+    fn hold(&self, event: Stamped<EngineEvent>) -> bool {
+        match self.backlog.try_send(event) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::AcqRel);
+                true
             }
-        }
-        true
-    }
-
-    fn hold(&self, backlog: &mut VecDeque<Stamped<EngineEvent>>, event: Stamped<EngineEvent>) {
-        if backlog.len() >= self.backlog_capacity {
-            self.dropped.fetch_add(1, Ordering::AcqRel);
-        } else {
-            backlog.push_back(event);
+            Err(TrySendError::Disconnected(_)) => false,
         }
     }
 }
 
-fn read_loop(reader: Box<dyn io::Read + Send>, delivery: Delivery) {
-    let epoch = delivery.epoch;
+fn read_loop(reader: Box<dyn io::Read + Send>, intake: Intake) {
+    let epoch = intake.epoch;
     let mut frames = FrameReader::new(reader);
-    let mut backlog: VecDeque<Stamped<EngineEvent>> = VecDeque::new();
     loop {
-        if !delivery.flush(&mut backlog) {
-            return;
-        }
         let (kind, payload) = match frames.next_frame() {
             Ok(Some(frame)) => frame,
             Ok(None) => return,
@@ -554,9 +559,33 @@ fn read_loop(reader: Box<dyn io::Read + Send>, delivery: Delivery) {
                 continue;
             }
         };
-        delivery.mark_alive();
-        if let Some(value) = stamped.value.into_event(epoch) {
-            delivery.hold(&mut backlog, Stamped { epoch, value });
+        intake.mark_alive();
+        if let Some(value) = stamped.value.into_event(epoch)
+            && !intake.hold(Stamped { epoch, value })
+        {
+            return;
+        }
+    }
+}
+
+fn deliver_loop(
+    pending: Receiver<Stamped<EngineEvent>>,
+    events: SyncSender<Stamped<EngineEvent>>,
+    cancelled: Arc<AtomicBool>,
+) {
+    while let Ok(mut next) = pending.recv() {
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            match events.try_send(next) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Full(back)) => {
+                    next = back;
+                    thread::park_timeout(DELIVERY_RETRY);
+                }
+            }
         }
     }
 }
