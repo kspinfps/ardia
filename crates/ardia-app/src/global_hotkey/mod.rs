@@ -2,6 +2,12 @@ use crate::platform::global_hotkey as platform;
 
 pub use platform::*;
 
+pub mod chord;
+pub mod driver;
+pub mod registry;
+pub mod search;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ardia_state::BrowserState;
@@ -13,16 +19,7 @@ use crate::coordinator::AppCoordinator;
 
 pub const COMMAND: &str = "newLittleArdia";
 pub const SEARCH_COMMAND: &str = "searchWithLittleArdia";
-pub const CARBON_COMMAND: u32 = 0x0100;
-pub const CARBON_SHIFT: u32 = 0x0200;
-pub const CARBON_OPTION: u32 = 0x0800;
-pub const CARBON_CONTROL: u32 = 0x1000;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Chord {
-    pub key_code: u32,
-    pub modifiers: u32,
-}
+pub use chord::{Chord, MOD_COMMAND, MOD_CONTROL, MOD_OPTION, MOD_SHIFT};
 
 const FUNCTION_KEYS: [u32; 20] = [
     0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F, 0x69, 0x6B, 0x71, 0x6A,
@@ -92,23 +89,77 @@ pub fn key_code(key: Key, layout: &KeyLayout) -> Option<u32> {
         .map(|code| code as u32)
 }
 
-pub fn chord(shortcut: &Shortcut, layout: &KeyLayout) -> Option<Chord> {
+pub trait KeyCodes {
+    fn code(&mut self, key: Key) -> Option<u32>;
+}
+
+impl KeyCodes for &KeyLayout {
+    fn code(&mut self, key: Key) -> Option<u32> {
+        key_code(key, self)
+    }
+}
+
+pub struct LayoutCodes<F> {
+    read: Option<F>,
+    layout: Option<Vec<Option<String>>>,
+}
+
+impl<F: FnOnce() -> Vec<Option<String>>> LayoutCodes<F> {
+    pub fn new(read: F) -> Self {
+        LayoutCodes {
+            read: Some(read),
+            layout: None,
+        }
+    }
+}
+
+impl<F: FnOnce() -> Vec<Option<String>>> KeyCodes for LayoutCodes<F> {
+    fn code(&mut self, key: Key) -> Option<u32> {
+        if let Some(code) = fixed_key_code(key) {
+            return Some(code);
+        }
+        let read = &mut self.read;
+        let layout = self
+            .layout
+            .get_or_insert_with(|| read.take().map(|read| read()).unwrap_or_default());
+        key_code(key, layout)
+    }
+}
+
+pub fn chord_in(shortcut: &Shortcut, codes: &mut impl KeyCodes) -> Option<Chord> {
     let m = shortcut.modifiers;
     let function_key = matches!(shortcut.key, Key::Function(_));
     if m.function && !function_key {
         return None;
     }
-    let modifiers = if m.command { CARBON_COMMAND } else { 0 }
-        | if m.option { CARBON_OPTION } else { 0 }
-        | if m.control { CARBON_CONTROL } else { 0 }
-        | if m.shift { CARBON_SHIFT } else { 0 };
-    if modifiers & (CARBON_COMMAND | CARBON_CONTROL) == 0 && !function_key {
+    let modifiers = if m.command { MOD_COMMAND } else { 0 }
+        | if m.option { MOD_OPTION } else { 0 }
+        | if m.control { MOD_CONTROL } else { 0 }
+        | if m.shift { MOD_SHIFT } else { 0 };
+    if modifiers & (MOD_COMMAND | MOD_CONTROL) == 0 && !function_key {
         return None;
     }
     Some(Chord {
-        key_code: key_code(shortcut.key, layout)?,
+        key_code: codes.code(shortcut.key)?,
         modifiers,
     })
+}
+
+pub fn chord(shortcut: &Shortcut, layout: &KeyLayout) -> Option<Chord> {
+    chord_in(shortcut, &mut &*layout)
+}
+
+pub fn wanted_in(
+    state: &BrowserState,
+    app_active: bool,
+    codes: &mut impl KeyCodes,
+) -> Option<Chord> {
+    if app_active || !state.settings.little_ardia_shortcut_from_any_app {
+        return None;
+    }
+    let map = state.shortcut_map(Platform::current());
+    let shortcut = map.primary(COMMAND)?;
+    chord_in(shortcut, codes)
 }
 
 pub fn wanted(
@@ -116,12 +167,19 @@ pub fn wanted(
     app_active: bool,
     layout: impl FnOnce() -> Vec<Option<String>>,
 ) -> Option<Chord> {
-    if app_active || !state.settings.little_ardia_shortcut_from_any_app {
-        return None;
+    wanted_in(state, app_active, &mut LayoutCodes::new(layout))
+}
+
+static APP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn app_active_noted() -> bool {
+    APP_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn note_app_active(coordinator: &AppCoordinator, active: bool) {
+    if APP_ACTIVE.swap(active, Ordering::AcqRel) != active {
+        coordinator.sync_global_hotkey();
     }
-    let map = state.shortcut_map(Platform::current());
-    let shortcut = map.primary(COMMAND)?;
-    chord(shortcut, &layout())
 }
 
 impl AppCoordinator {
@@ -188,8 +246,8 @@ pub fn landed(keyed: bool, app_in_front: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppCoordinator, BrowserState, CARBON_COMMAND, CARBON_OPTION, COMMAND, Chord, Duration, Key,
-        LANDING_CHECK, LAYOUT_KEY_CODES, Platform, Shortcut, chord, key_code, landed,
+        AppCoordinator, BrowserState, COMMAND, Chord, Duration, Key, LANDING_CHECK,
+        LAYOUT_KEY_CODES, MOD_COMMAND, MOD_OPTION, Platform, Shortcut, chord, key_code, landed,
         main_keys_shift_layer, wanted,
     };
     use ardia_state::actions::Action;
@@ -348,7 +406,7 @@ mod tests {
             chord(&cmd_opt_n, &us()),
             Some(Chord {
                 key_code: 0x2D,
-                modifiers: CARBON_COMMAND | CARBON_OPTION
+                modifiers: MOD_COMMAND | MOD_OPTION
             })
         );
         let opt_n = Shortcut::new(

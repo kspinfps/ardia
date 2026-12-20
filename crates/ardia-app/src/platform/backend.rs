@@ -17,6 +17,8 @@ mod desktop_contrast;
 #[cfg(unix)]
 #[path = "../control_doorbell/unix/platform.rs"]
 pub(crate) mod doorbell_admission;
+#[path = "../global_hotkey/platform.rs"]
+pub(crate) mod global_hotkey;
 #[path = "../hosted_desktop/platform.rs"]
 pub(crate) mod hosted_desktop;
 #[path = "../ipc/platform/launch.rs"]
