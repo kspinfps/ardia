@@ -3,9 +3,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::thread::Thread;
 
-use crate::epoch::{EngineEpoch, EpochFence, Stamped};
+use crate::epoch::{EngineEpoch, EpochFence, FenceVerdict, Stamped};
 use crate::message::{Command, EngineEvent};
 use crate::surface::{SurfaceFrame, SurfaceSlot};
+
+pub const LIFECYCLE_CAPACITY: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommandSeq(pub u64);
@@ -45,12 +47,14 @@ pub(crate) struct OutboundCommand {
 pub(crate) struct HostSide {
     pub(crate) commands: Receiver<OutboundCommand>,
     pub(crate) events: SyncSender<Stamped<EngineEvent>>,
+    pub(crate) lifecycle: SyncSender<Stamped<EngineEvent>>,
     pub(crate) published_epoch: Arc<AtomicU64>,
 }
 
 pub struct EngineClient {
     commands: SyncSender<OutboundCommand>,
     events: Receiver<Stamped<EngineEvent>>,
+    lifecycle: Receiver<Stamped<EngineEvent>>,
     published_epoch: Arc<AtomicU64>,
     fence: EpochFence,
     surface: SurfaceSlot,
@@ -62,10 +66,12 @@ pub struct EngineClient {
 pub(crate) fn connect(command_capacity: usize, event_capacity: usize) -> (EngineClient, HostSide) {
     let (command_tx, command_rx) = sync_channel(command_capacity);
     let (event_tx, event_rx) = sync_channel(event_capacity);
+    let (lifecycle_tx, lifecycle_rx) = sync_channel(LIFECYCLE_CAPACITY);
     let published_epoch = Arc::new(AtomicU64::new(EngineEpoch::NONE.get()));
     let client = EngineClient {
         commands: command_tx,
         events: event_rx,
+        lifecycle: lifecycle_rx,
         published_epoch: Arc::clone(&published_epoch),
         fence: EpochFence::default(),
         surface: SurfaceSlot::default(),
@@ -78,6 +84,7 @@ pub(crate) fn connect(command_capacity: usize, event_capacity: usize) -> (Engine
         HostSide {
             commands: command_rx,
             events: event_tx,
+            lifecycle: lifecycle_tx,
             published_epoch,
         },
     )
@@ -90,8 +97,15 @@ impl EngineClient {
 
     pub fn submit_command(&mut self, command: Command) -> Result<CommandSeq, BackpressureError> {
         let seq = CommandSeq(self.next_seq);
+        let closing = match command {
+            Command::Close { tab } => Some(tab),
+            Command::Navigate { .. } | Command::Resize { .. } => None,
+        };
         match self.commands.try_send(OutboundCommand { seq, command }) {
             Ok(()) => {
+                if let Some(tab) = closing {
+                    self.surface.forget(tab);
+                }
                 self.next_seq = self.next_seq.wrapping_add(1).max(1);
                 if let Some(host_thread) = &self.host_thread {
                     host_thread.unpark();
@@ -117,32 +131,19 @@ impl EngineClient {
             ..PollSummary::default()
         };
         while summary.delivered + summary.dropped_stale < budget {
-            let stamped = match self.events.try_recv() {
-                Ok(stamped) => stamped,
+            match self.lifecycle.try_recv() {
+                Ok(stamped) => self.accept(stamped, out, &mut summary),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        while summary.delivered + summary.dropped_stale < budget {
+            match self.events.try_recv() {
+                Ok(stamped) => self.accept(stamped, out, &mut summary),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     summary.host_gone = true;
                     break;
                 }
-            };
-            if let EngineEvent::Surface(frame) = stamped.value {
-                let before = self.fence.current();
-                if self.surface.offer(&mut self.fence, frame) {
-                    summary.surface_updated = true;
-                    summary.epoch_advanced |= self.fence.current() != before;
-                    summary.delivered += 1;
-                } else {
-                    summary.dropped_stale += 1;
-                }
-                continue;
-            }
-            let verdict = self.fence.admit(stamped.epoch);
-            if verdict.admitted() {
-                summary.epoch_advanced |= !matches!(verdict, crate::epoch::FenceVerdict::Current);
-                out.push(stamped);
-                summary.delivered += 1;
-            } else {
-                summary.dropped_stale += 1;
             }
         }
         self.dropped_stale_total = self
@@ -151,8 +152,35 @@ impl EngineClient {
         summary
     }
 
-    pub fn latest_surface_frame(&self) -> Option<SurfaceFrame> {
-        self.surface.latest(&self.fence)
+    fn accept(
+        &mut self,
+        stamped: Stamped<EngineEvent>,
+        out: &mut Vec<Stamped<EngineEvent>>,
+        summary: &mut PollSummary,
+    ) {
+        if let EngineEvent::Surface(frame) = stamped.value {
+            let before = self.fence.current();
+            if self.surface.offer(&mut self.fence, frame) {
+                summary.surface_updated = true;
+                summary.epoch_advanced |= self.fence.current() != before;
+                summary.delivered += 1;
+            } else {
+                summary.dropped_stale += 1;
+            }
+            return;
+        }
+        let verdict = self.fence.admit(stamped.epoch);
+        if verdict.admitted() {
+            summary.epoch_advanced |= !matches!(verdict, FenceVerdict::Current);
+            out.push(stamped);
+            summary.delivered += 1;
+        } else {
+            summary.dropped_stale += 1;
+        }
+    }
+
+    pub fn latest_surface_frame(&self, tab: u64) -> Option<SurfaceFrame> {
+        self.surface.latest(&self.fence, tab)
     }
 
     pub fn current_epoch(&self) -> EngineEpoch {
@@ -285,7 +313,7 @@ mod tests {
         );
         let mut out = Vec::new();
         assert!(client.poll_events(&mut out, 16).surface_updated);
-        assert_eq!(client.latest_surface_frame(), Some(surface(1, 1)));
+        assert_eq!(client.latest_surface_frame(1), Some(surface(1, 1)));
         host.published_epoch.store(2, Ordering::Release);
         assert!(
             host.events
@@ -297,7 +325,7 @@ mod tests {
         );
         let summary = client.poll_events(&mut out, 16);
         assert!(!summary.surface_updated);
-        assert_eq!(client.latest_surface_frame(), None);
+        assert_eq!(client.latest_surface_frame(1), None);
         assert!(out.is_empty());
     }
 

@@ -134,9 +134,11 @@ pub struct SurfaceFrame {
     pub handle: SurfaceHandle,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+pub const MAX_SURFACE_TABS: usize = 512;
+
+#[derive(Clone, Debug, Default)]
 pub struct SurfaceSlot {
-    latest: Option<SurfaceFrame>,
+    frames: Vec<SurfaceFrame>,
 }
 
 impl SurfaceSlot {
@@ -144,23 +146,32 @@ impl SurfaceSlot {
         if !fence.admit(frame.epoch).admitted() {
             return false;
         }
-        match self.latest {
-            Some(held)
-                if held.epoch == frame.epoch
-                    && held.tab == frame.tab
-                    && held.frame_seq >= frame.frame_seq =>
-            {
-                false
+        let current = fence.current();
+        self.frames.retain(|held| held.epoch == current);
+        let full = self.frames.len() >= MAX_SURFACE_TABS;
+        match self.frames.iter_mut().find(|held| held.tab == frame.tab) {
+            Some(held) if held.frame_seq >= frame.frame_seq => false,
+            Some(held) => {
+                *held = frame;
+                true
             }
-            _ => {
-                self.latest = Some(frame);
+            None if full => false,
+            None => {
+                self.frames.push(frame);
                 true
             }
         }
     }
 
-    pub fn latest(&self, fence: &EpochFence) -> Option<SurfaceFrame> {
-        self.latest.filter(|frame| frame.epoch == fence.current())
+    pub fn latest(&self, fence: &EpochFence, tab: u64) -> Option<SurfaceFrame> {
+        self.frames
+            .iter()
+            .find(|held| held.tab == tab && held.epoch == fence.current())
+            .copied()
+    }
+
+    pub fn forget(&mut self, tab: u64) {
+        self.frames.retain(|held| held.tab != tab);
     }
 }
 
@@ -189,10 +200,160 @@ mod tests {
         assert!(slot.offer(&mut fence, frame(1, 5)));
         assert!(!slot.offer(&mut fence, frame(1, 4)));
         fence.observe(EngineEpoch(2));
-        assert_eq!(slot.latest(&fence), None);
+        assert_eq!(slot.latest(&fence, 1), None);
         assert!(!slot.offer(&mut fence, frame(1, 9)));
         assert!(slot.offer(&mut fence, frame(2, 1)));
-        assert_eq!(slot.latest(&fence), Some(frame(2, 1)));
+        assert_eq!(slot.latest(&fence, 1), Some(frame(2, 1)));
+    }
+
+    #[test]
+    fn each_tab_keeps_its_own_latest_surface() {
+        let mut fence = EpochFence::default();
+        let mut slot = SurfaceSlot::default();
+        let on_tab = |tab: u64, frame_seq: u64| SurfaceFrame {
+            tab,
+            ..frame(1, frame_seq)
+        };
+        assert!(slot.offer(&mut fence, on_tab(1, 1)));
+        assert!(slot.offer(&mut fence, on_tab(2, 1)));
+        assert!(slot.offer(&mut fence, on_tab(1, 2)));
+        assert_eq!(slot.latest(&fence, 1), Some(on_tab(1, 2)));
+        assert_eq!(slot.latest(&fence, 2), Some(on_tab(2, 1)));
+        assert_eq!(slot.latest(&fence, 3), None);
+        slot.forget(1);
+        assert_eq!(slot.latest(&fence, 1), None);
+        assert_eq!(slot.latest(&fence, 2), Some(on_tab(2, 1)));
+    }
+
+    #[test]
+    fn an_engine_cannot_grow_the_surface_table_past_its_cap() {
+        let mut fence = EpochFence::default();
+        let mut slot = SurfaceSlot::default();
+        for tab in 0..MAX_SURFACE_TABS as u64 {
+            assert!(slot.offer(&mut fence, SurfaceFrame { tab, ..frame(1, 1) }));
+        }
+        assert!(!slot.offer(
+            &mut fence,
+            SurfaceFrame {
+                tab: u64::MAX,
+                ..frame(1, 1)
+            }
+        ));
+        assert!(slot.offer(
+            &mut fence,
+            SurfaceFrame {
+                tab: 0,
+                ..frame(1, 2)
+            }
+        ));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Offer {
+            epoch: u64,
+            tab: u64,
+            frame_seq: u64,
+        },
+        Observe {
+            epoch: u64,
+        },
+        Forget {
+            tab: u64,
+        },
+    }
+
+    fn every_step() -> Vec<Step> {
+        let mut steps = Vec::new();
+        for epoch in 0..3 {
+            for tab in 0..2 {
+                for frame_seq in 0..3 {
+                    steps.push(Step::Offer {
+                        epoch,
+                        tab,
+                        frame_seq,
+                    });
+                }
+            }
+            steps.push(Step::Observe { epoch });
+        }
+        steps.extend((0..2).map(|tab| Step::Forget { tab }));
+        steps
+    }
+
+    fn walk(
+        slot: &mut SurfaceSlot,
+        fence: &mut EpochFence,
+        model: &mut [Option<SurfaceFrame>; 2],
+        step: Step,
+    ) {
+        match step {
+            Step::Offer {
+                epoch,
+                tab,
+                frame_seq,
+            } => {
+                let offered = SurfaceFrame {
+                    epoch: EngineEpoch(epoch),
+                    tab,
+                    frame_seq,
+                    ..frame(0, 0)
+                };
+                let before = fence.current();
+                let fresh = offered.epoch != EngineEpoch::NONE && offered.epoch >= before;
+                let current = before.max(offered.epoch);
+                let held = model[tab as usize].filter(|held| fresh && held.epoch == current);
+                let expected = fresh && held.is_none_or(|held| held.frame_seq < frame_seq);
+                assert_eq!(
+                    slot.offer(fence, offered),
+                    expected,
+                    "{step:?} after {model:?}"
+                );
+                if fresh {
+                    for other in model.iter_mut() {
+                        *other = other.filter(|held| held.epoch == current);
+                    }
+                }
+                if expected {
+                    model[tab as usize] = Some(offered);
+                }
+            }
+            Step::Observe { epoch } => {
+                fence.observe(EngineEpoch(epoch));
+            }
+            Step::Forget { tab } => {
+                slot.forget(tab);
+                model[tab as usize] = None;
+            }
+        }
+        for (tab, expected) in model.iter().enumerate() {
+            let expected = expected.filter(|held| held.epoch == fence.current());
+            assert_eq!(
+                slot.latest(fence, tab as u64),
+                expected,
+                "tab {tab} after {step:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_three_step_sequence_keeps_each_tab_on_its_own_newest_current_frame() {
+        let steps = every_step();
+        let mut walked = 0usize;
+        for &first in &steps {
+            for &second in &steps {
+                for &third in &steps {
+                    let mut slot = SurfaceSlot::default();
+                    let mut fence = EpochFence::default();
+                    let mut model = [None; 2];
+                    for step in [first, second, third] {
+                        walk(&mut slot, &mut fence, &mut model, step);
+                    }
+                    walked += 1;
+                }
+            }
+        }
+        assert_eq!(walked, steps.len().pow(3));
     }
 
     #[test]

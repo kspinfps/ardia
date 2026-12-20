@@ -50,14 +50,14 @@ fn gone(pid: i64) -> bool {
     !alive && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn run_as_ui_thread() {
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn run_as_ui_thread() {}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -127,7 +127,7 @@ fn sigstop_engine_freeze_immunity() {
         }
         let before = events.len();
         client.poll_events(&mut events, 256);
-        let surface = client.latest_surface_frame();
+        let surface = client.latest_surface_frame(1);
         ticks.push(work.elapsed());
 
         for event in &events[before..] {
@@ -173,7 +173,7 @@ fn sigstop_engine_freeze_immunity() {
             ready_ticks_after_recovery += 1;
             if ready_ticks_after_recovery > TAIL_TICKS
                 && client
-                    .latest_surface_frame()
+                    .latest_surface_frame(1)
                     .is_some_and(|frame| frame.epoch == EngineEpoch(2))
             {
                 break;

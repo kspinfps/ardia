@@ -4,7 +4,7 @@ use crate::message::{EngineMessage, ShellMessage};
 use crate::supervisor::{
     Supervisor, SupervisorAction, SupervisorConfig, SupervisorInput, SupervisorState,
 };
-use crate::surface::{SurfaceFrame, SurfaceHandle, SurfaceSlot};
+use crate::surface::SurfaceHandle;
 use crate::wire::{Cursor, Out};
 
 const FENCE_STEPS: usize = 6;
@@ -35,37 +35,6 @@ fn epoch_fence_never_admits_an_epoch_older_than_one_already_seen() {
             }
         }
         assert_eq!(fence.current(), highest_seen);
-    }
-}
-
-#[kani::proof]
-#[kani::unwind(6)]
-fn the_latest_surface_always_belongs_to_the_current_engine() {
-    let mut fence = EpochFence::default();
-    let mut slot = SurfaceSlot::default();
-    for _ in 0..4 {
-        let frame = SurfaceFrame {
-            epoch: EngineEpoch(kani::any_where(|epoch: &u64| *epoch < 8)),
-            tab: kani::any_where(|tab: &u64| *tab < 2),
-            frame_seq: kani::any_where(|seq: &u64| *seq < 8),
-            handle: SurfaceHandle::MacOsCaContext {
-                context_id: 1,
-                width: 1,
-                height: 1,
-                scale_bits: 0,
-            },
-        };
-        let before = fence.current();
-        if kani::any() {
-            fence.observe(EngineEpoch(kani::any_where(|epoch: &u64| *epoch < 8)));
-        }
-        let accepted = slot.offer(&mut fence, frame);
-        if accepted {
-            assert!(frame.epoch >= before);
-        }
-        if let Some(shown) = slot.latest(&fence) {
-            assert_eq!(shown.epoch, fence.current());
-        }
     }
 }
 

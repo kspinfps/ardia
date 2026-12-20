@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -36,6 +36,9 @@ impl Default for HostConfig {
     }
 }
 
+const MAX_PENDING_LIFECYCLE: usize = 256;
+const DELIVERY_RETRY: Duration = Duration::from_millis(1);
+
 #[derive(Clone, Copy)]
 struct Clock {
     origin: Instant,
@@ -52,6 +55,37 @@ struct Shared {
     stop: AtomicBool,
     engine_pid: AtomicU32,
     restarts: AtomicU64,
+    io_threads: Arc<AtomicUsize>,
+}
+
+#[derive(Clone)]
+pub struct IoThreads {
+    live: Arc<AtomicUsize>,
+}
+
+impl IoThreads {
+    pub fn live(&self) -> usize {
+        self.live.load(Ordering::Acquire)
+    }
+}
+
+struct LiveThread {
+    live: Arc<AtomicUsize>,
+}
+
+impl LiveThread {
+    fn enter(live: &Arc<AtomicUsize>) -> Self {
+        live.fetch_add(1, Ordering::AcqRel);
+        Self {
+            live: Arc::clone(live),
+        }
+    }
+}
+
+impl Drop for LiveThread {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub struct EngineHost {
@@ -87,6 +121,12 @@ impl EngineHost {
         Some(self.shared.engine_pid.load(Ordering::Acquire)).filter(|&pid| pid != 0)
     }
 
+    pub fn io_threads(&self) -> IoThreads {
+        IoThreads {
+            live: Arc::clone(&self.shared.io_threads),
+        }
+    }
+
     pub fn total_restarts(&self) -> u64 {
         self.shared.restarts.load(Ordering::Acquire)
     }
@@ -120,6 +160,7 @@ struct Generation {
     outbox: SyncSender<Vec<u8>>,
     last_frame_ms: Arc<AtomicU64>,
     seen_frame_ms: u64,
+    cancelled: Arc<AtomicBool>,
 }
 
 struct Driver {
@@ -136,6 +177,8 @@ struct Driver {
     heartbeat_nonce: u64,
     shutdown_requested: bool,
     last_loss: Option<LossReason>,
+    lifecycle: SyncSender<Stamped<EngineEvent>>,
+    pending_lifecycle: VecDeque<Stamped<EngineEvent>>,
 }
 
 impl Driver {
@@ -156,6 +199,8 @@ impl Driver {
             heartbeat_nonce: 0,
             shutdown_requested: false,
             last_loss: None,
+            lifecycle: side.lifecycle,
+            pending_lifecycle: VecDeque::new(),
         }
     }
 
@@ -170,6 +215,7 @@ impl Driver {
             self.pump_commands();
             self.observe_generation();
             self.feed(SupervisorInput::Tick);
+            self.flush_lifecycle();
         }
         if let Some(mut generation) = self.generation.take() {
             self.teardown(&mut generation);
@@ -326,24 +372,35 @@ impl Driver {
         let last_frame_ms = Arc::new(AtomicU64::new(0));
         let EngineChannel { reader, writer } = channel;
         let writer_name = format!("ardia-engine-writer-{}", epoch.get());
-        if let Err(error) = thread::Builder::new()
-            .name(writer_name)
-            .spawn(move || write_loop(inbox, writer))
-        {
+        if let Err(error) = thread::Builder::new().name(writer_name).spawn({
+            let live = LiveThread::enter(&self.shared.io_threads);
+            move || {
+                let _live = live;
+                write_loop(inbox, writer);
+            }
+        }) {
             log::error!(
                 "engine ipc: starting the writer for epoch {} failed: {error}",
                 epoch.get()
             );
         }
         let reader_name = format!("ardia-engine-reader-{}", epoch.get());
-        let events = self.events.clone();
-        let clock = self.clock;
-        let overflow_cap = self.config.event_capacity.max(1);
-        let stamp = Arc::clone(&last_frame_ms);
-        if let Err(error) = thread::Builder::new()
-            .name(reader_name)
-            .spawn(move || read_loop(epoch, reader, events, stamp, clock, overflow_cap))
-        {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let delivery = Delivery {
+            epoch,
+            events: self.events.clone(),
+            last_frame_ms: Arc::clone(&last_frame_ms),
+            cancelled: Arc::clone(&cancelled),
+            clock: self.clock,
+            overflow_cap: self.config.event_capacity.max(1),
+        };
+        if let Err(error) = thread::Builder::new().name(reader_name).spawn({
+            let live = LiveThread::enter(&self.shared.io_threads);
+            move || {
+                let _live = live;
+                read_loop(reader, delivery);
+            }
+        }) {
             log::error!(
                 "engine ipc: starting the reader for epoch {} failed: {error}",
                 epoch.get()
@@ -355,10 +412,12 @@ impl Driver {
             outbox,
             last_frame_ms,
             seen_frame_ms: 0,
+            cancelled,
         }
     }
 
     fn teardown(&self, generation: &mut Generation) {
+        generation.cancelled.store(true, Ordering::Release);
         if let Err(error) = generation.process.kill_tree() {
             log::warn!(
                 "engine ipc: tearing down engine epoch {} failed: {error}",
@@ -368,12 +427,30 @@ impl Driver {
         self.shared.engine_pid.store(0, Ordering::Release);
     }
 
-    fn emit(&self, epoch: EngineEpoch, value: EngineEvent) {
-        if let Err(TrySendError::Full(_)) = self.events.try_send(Stamped { epoch, value }) {
+    fn emit(&mut self, epoch: EngineEpoch, value: EngineEvent) {
+        if self.pending_lifecycle.len() >= MAX_PENDING_LIFECYCLE {
+            self.pending_lifecycle.pop_front();
             log::warn!(
-                "engine ipc: the UI event queue is full; a lifecycle event for epoch {} was dropped",
-                epoch.get()
+                "engine ipc: the UI has not polled through {MAX_PENDING_LIFECYCLE} engine lifecycle changes; the oldest was dropped"
             );
+        }
+        self.pending_lifecycle.push_back(Stamped { epoch, value });
+        self.flush_lifecycle();
+    }
+
+    fn flush_lifecycle(&mut self) {
+        while let Some(next) = self.pending_lifecycle.pop_front() {
+            match self.lifecycle.try_send(next) {
+                Ok(()) => {}
+                Err(TrySendError::Full(next)) => {
+                    self.pending_lifecycle.push_front(next);
+                    return;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.pending_lifecycle.clear();
+                    return;
+                }
+            }
         }
     }
 }
@@ -399,18 +476,64 @@ fn write_loop(inbox: Receiver<Vec<u8>>, mut writer: Box<dyn Write + Send>) {
     }
 }
 
-fn read_loop(
+struct Delivery {
     epoch: EngineEpoch,
-    reader: Box<dyn io::Read + Send>,
     events: SyncSender<Stamped<EngineEvent>>,
     last_frame_ms: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
     clock: Clock,
     overflow_cap: usize,
-) {
+}
+
+impl Delivery {
+    fn mark_alive(&self) {
+        self.last_frame_ms
+            .store(self.clock.now_ms().max(1), Ordering::Release);
+    }
+
+    fn flush(&self, pending: &mut VecDeque<Stamped<EngineEvent>>) -> bool {
+        while let Some(next) = pending.pop_front() {
+            match self.events.try_send(next) {
+                Ok(()) => {}
+                Err(TrySendError::Disconnected(_)) => return false,
+                Err(TrySendError::Full(next)) if pending.len() < self.overflow_cap => {
+                    pending.push_front(next);
+                    return true;
+                }
+                Err(TrySendError::Full(next)) => {
+                    if !self.wait_for_room(next) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn wait_for_room(&self, mut next: Stamped<EngineEvent>) -> bool {
+        loop {
+            if self.cancelled.load(Ordering::Acquire) {
+                return false;
+            }
+            self.mark_alive();
+            match self.events.try_send(next) {
+                Ok(()) => return true,
+                Err(TrySendError::Disconnected(_)) => return false,
+                Err(TrySendError::Full(back)) => {
+                    next = back;
+                    thread::park_timeout(DELIVERY_RETRY);
+                }
+            }
+        }
+    }
+}
+
+fn read_loop(reader: Box<dyn io::Read + Send>, delivery: Delivery) {
+    let epoch = delivery.epoch;
     let mut frames = FrameReader::new(reader);
     let mut pending: VecDeque<Stamped<EngineEvent>> = VecDeque::new();
     loop {
-        if !flush(&events, &mut pending, overflow_cap) {
+        if !delivery.flush(&mut pending) {
             return;
         }
         let (kind, payload) = match frames.next_frame() {
@@ -424,6 +547,9 @@ fn read_loop(
                 return;
             }
         };
+        if delivery.cancelled.load(Ordering::Acquire) {
+            return;
+        }
         let stamped = match EngineMessage::decode(kind, &payload) {
             Ok(stamped) if stamped.epoch == epoch => stamped,
             Ok(stamped) => {
@@ -439,32 +565,9 @@ fn read_loop(
                 continue;
             }
         };
-        last_frame_ms.store(clock.now_ms().max(1), Ordering::Release);
+        delivery.mark_alive();
         if let Some(value) = stamped.value.into_event(epoch) {
             pending.push_back(Stamped { epoch, value });
         }
     }
-}
-
-fn flush(
-    events: &SyncSender<Stamped<EngineEvent>>,
-    pending: &mut VecDeque<Stamped<EngineEvent>>,
-    overflow_cap: usize,
-) -> bool {
-    while let Some(next) = pending.pop_front() {
-        match events.try_send(next) {
-            Ok(()) => {}
-            Err(TrySendError::Disconnected(_)) => return false,
-            Err(TrySendError::Full(next)) if pending.len() < overflow_cap => {
-                pending.push_front(next);
-                return true;
-            }
-            Err(TrySendError::Full(next)) => {
-                if events.send(next).is_err() {
-                    return false;
-                }
-            }
-        }
-    }
-    true
 }

@@ -104,21 +104,29 @@ The UI thread holds an `EngineClient`. Its whole surface is:
 ```rust
 fn submit_command(&mut self, command: Command) -> Result<CommandSeq, BackpressureError>;
 fn poll_events(&mut self, out: &mut Vec<Stamped<EngineEvent>>, budget: usize) -> PollSummary;
-fn latest_surface_frame(&self) -> Option<SurfaceFrame>;
+fn latest_surface_frame(&self, tab: u64) -> Option<SurfaceFrame>;
 fn current_epoch(&self) -> EngineEpoch;
 ```
 
 There is no `send_and_wait`, no future to block on and no lock. `submit_command` is a `try_send` into a bounded
 queue; a full queue returns `BackpressureError::Full(command)` at once, with the command handed back, and the UI
 decides (coalesce a resize, show a busy state, retry next frame). `poll_events` drains at most `budget` events with
-`try_recv`. Replies are correlated by `CommandSeq`, never awaited.
+`try_recv`, lifecycle events (`Started`, `Lost`) first and then engine events. Replies are correlated by `CommandSeq`,
+never awaited.
+
+Lifecycle events travel on their own bounded channel, and the supervisor keeps any that don't fit and retries them on
+every tick, so a saturated event queue can delay `Started { replacing }` but never drop it. Because a new epoch's
+`Started` is queued before that engine is spawned and lifecycle drains first, it always reaches the UI before that
+epoch's `Ready`.
 
 The ast-grep rule `engine-ipc-client-blocking` rejects `recv`, `recv_timeout`, `send`, `lock`, `join`, `wait`,
 `read_exact`, `write_all` and `sleep` anywhere in `crates/ardia-engine-ipc/src/client*`; `engine-ipc-panic-allowance`
 rejects any `allow`/`expect` of `clippy::unwrap_used`, `expect_used` or `panic` in the crate, which denies all three.
 
-Every place that may wait lives on the host's threads: the supervisor thread blocks on its command queue with a
-1–2 ms timeout, the writer blocks on the socket, and the reader blocks on the socket. A frozen engine fills the socket,
+Every place that may wait lives on the host's threads. The supervisor never blocks on the command queue; it drains
+it with `try_recv` and parks for at most the poll interval, and `submit_command` unparks it. That matters because
+std's `mpsc` takes the channel's waker mutex on `try_send` whenever a receiver is parked in `recv_timeout`. The writer
+blocks on the socket and the reader blocks on the socket. A frozen engine fills the socket,
 then the writer's bounded outbox, then the client's bounded queue, and the UI sees `Full`; it never sees a stall.
 
 ## Epoch fencing
@@ -133,6 +141,8 @@ up when a newer one arrives. `SurfaceSlot` applies the same fence to surfaces an
 within one epoch. So once anything from epoch N+1 (or the published epoch N+1) has been seen, nothing from N or
 earlier is delivered or drawn, whatever order the old reader's queued events arrive in. `latest_surface_frame`
 returns `None` the moment the epoch advances, so a dead engine's `CAContext` id or DXGI handle is never composited.
+`SurfaceSlot` keeps the newest frame of each tab separately (at most `MAX_SURFACE_TABS`, so an engine cannot grow
+it without bound), and submitting `Close { tab }` forgets that tab's frame.
 
 ## Zero-copy surfaces
 
@@ -161,6 +171,10 @@ any live ─Shutdown─▶ Stopping ─Exited or Tick(grace)─▶ Kill ─▶ S
 - Liveness is any frame from the current engine; the supervisor sends a `Heartbeat` every `heartbeat_interval_ms` so an
   idle engine still answers. A `SIGSTOP`ped, deadlocked or spinning engine stops answering and is killed after
   `hang_timeout_ms`.
+- A UI that stops polling is not an engine hang. When the UI queue and the reader's overflow buffer are both full,
+  the reader waits for room in 1 ms steps and marks the engine alive on each step, because the engine's output is
+  queued behind the UI rather than missing. The wait checks a per-engine cancel flag, so tearing that engine down
+  always frees its reader, even when the UI never polls again.
 - Backoff doubles from `backoff_base_ms` up to `backoff_max_ms` (shift capped at 16, saturating multiply). After
   `stable_after_ms` of uninterrupted life the consecutive count resets; after `max_consecutive_restarts` crashes in a
   row the supervisor stops in `Failed` and the UI shows the engine error page instead of a restart storm.
@@ -205,7 +219,6 @@ Kani harnesses (`crates/ardia-engine-ipc/src/proofs.rs`, run with
 | Harness | Proves |
 |---|---|
 | `epoch_fence_never_admits_an_epoch_older_than_one_already_seen` | Over any interleaving of observed and delivered epochs, nothing older than the highest seen epoch is admitted and admitted epochs never go backwards. |
-| `the_latest_surface_always_belongs_to_the_current_engine` | `latest_surface_frame` only ever returns a frame of the current epoch, and an accepted frame is never older than the fence. |
 | `the_supervisor_stays_bounded_and_monotone_under_any_input` | Over any inputs and clock steps: epochs never decrease, each `Spawn` names a strictly newer epoch, kills and heartbeats name the current one, the restart count stays under its cap and backoff never exceeds its max. |
 | `shutdown_from_any_reachable_state_stops_within_the_grace_period_and_never_spawns_again` | From any reachable state, `Shutdown` reaches a terminal state by the grace deadline whatever else arrives, and no `Spawn` follows. |
 | `backoff_never_overflows` | Backoff for any base, max and attempt stays within the max. |
@@ -213,6 +226,11 @@ Kani harnesses (`crates/ardia-engine-ipc/src/proofs.rs`, run with
 | `text_decoding_never_panics_or_reads_past_its_input` | Length-prefixed UTF-8 text decodes without panic for any bytes, and the decoded text is never longer than the input after its length prefix. |
 | `surface_handle_decoding_never_panics_and_round_trips` | Any bytes decode to a `SurfaceHandle` without panic, and a decoded handle re-encodes to exactly the bytes it was read from. |
 | `engine_message_decoding_never_panics`, `shell_message_decoding_never_panics` | Every message kind decodes any payload up to 19 bytes without panic; text and surface fields beyond that are covered by the two harnesses above. |
+
+`SurfaceSlot` is checked by an exhaustive state-space test instead of a Kani harness:
+`every_three_step_sequence_keeps_each_tab_on_its_own_newest_current_frame` walks every three-step sequence of offers
+(3 epochs, 2 tabs, 3 frame sequences), fence advances and forgets against a reference model in `cargo test`. CBMC's
+model of the slot's `Vec` passed 6 GB at two steps, so a bounded harness for it would not finish on a shared Mac.
 
 ## Rollout: four strangler-fig PRs
 

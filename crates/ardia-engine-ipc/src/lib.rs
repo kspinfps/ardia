@@ -17,7 +17,7 @@ mod proofs;
 pub use client::{BackpressureError, CommandSeq, EngineClient, PollSummary};
 pub use epoch::{EngineEpoch, EpochFence, Stamped};
 pub use frame::{FrameError, FrameReader, MAX_PAYLOAD_LEN};
-pub use host::{EngineHost, HostConfig};
+pub use host::{EngineHost, HostConfig, IoThreads};
 pub use message::{Command, EncodeError, EngineEvent, EngineMessage, LossReason, ShellMessage};
 pub use process::{EngineLaunch, EngineProcess};
 pub use supervisor::{

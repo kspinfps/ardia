@@ -1,5 +1,7 @@
 use std::io::{self, Read, Write};
 
+use ardia_platform::OsKind;
+
 use crate::epoch::EngineEpoch;
 use crate::frame::{FrameReader, ReadError};
 use crate::message::{Command, EngineMessage, ShellMessage};
@@ -38,16 +40,15 @@ impl<W: Write> EngineEndpoint<W> {
         let frame_seq = self.next_frame_seq;
         self.next_frame_seq = self.next_frame_seq.saturating_add(1);
         let context_id = u32::try_from(tab & u64::from(u32::MAX)).unwrap_or(0);
-        let handle = if cfg!(target_os = "windows") {
-            SurfaceHandle::WindowsDxgiHandle {
+        let handle = match OsKind::current() {
+            OsKind::Windows => SurfaceHandle::WindowsDxgiHandle {
                 shared_handle: tab,
                 adapter_luid: 0,
                 width,
                 height,
                 scale_bits,
-            }
-        } else if cfg!(target_os = "linux") {
-            SurfaceHandle::LinuxDmaBuf {
+            },
+            OsKind::Linux => SurfaceHandle::LinuxDmaBuf {
                 fourcc: u32::from_le_bytes(*b"AR24"),
                 modifier: 0,
                 width,
@@ -55,14 +56,13 @@ impl<W: Write> EngineEndpoint<W> {
                 stride: width.saturating_mul(4),
                 offset: 0,
                 scale_bits,
-            }
-        } else {
-            SurfaceHandle::MacOsCaContext {
+            },
+            OsKind::Mac => SurfaceHandle::MacOsCaContext {
                 context_id,
                 width,
                 height,
                 scale_bits,
-            }
+            },
         };
         EngineMessage::Surface {
             tab,
