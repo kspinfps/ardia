@@ -20,6 +20,7 @@ const SUPER: u16 = 64;
 const LOCK_STATES: [u16; 4] = [0, LOCK, NUM_LOCK, LOCK | NUM_LOCK];
 const CHORD_MASK: u16 = SHIFT | CONTROL | ALT | SUPER;
 const CORE_GROUP_COLUMNS: usize = 4;
+const KEYPAD_KEYSYMS: std::ops::RangeInclusive<u32> = 0xFF80..=0xFFBD;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Grab {
@@ -62,7 +63,10 @@ fn same_symbol(mapped: u32, wanted: u32) -> bool {
         return true;
     }
     let typed = |sym: u32| xkeysym::Keysym::new(sym).key_char();
-    mapped != 0 && typed(wanted).is_some() && typed(mapped) == typed(wanted)
+    mapped != 0
+        && !KEYPAD_KEYSYMS.contains(&mapped)
+        && typed(wanted).is_some()
+        && typed(mapped) == typed(wanted)
 }
 
 pub fn find_keycode(
@@ -329,6 +333,29 @@ mod tests {
             "Ctrl+\u{20ac} must not register as Ctrl+E"
         );
         assert_eq!(find_keycode(&euro_on_e, 8, 26, 0x65), Some((26, false)));
+    }
+
+    #[test]
+    fn a_main_keyboard_symbol_is_never_grabbed_on_the_keypad() {
+        let equal_plus_and_keypad = [
+            0x3D, 0x2B, 0x3D, 0x2B, 0x38, 0x2A, 0x38, 0x2A, 0xFFAB, 0xFFAB, 0xFFAB, 0xFFAB, 0xFFAA,
+            0xFFAA, 0xFFAA, 0xFFAA,
+        ];
+        assert_eq!(
+            find_keycode(&equal_plus_and_keypad, 4, 21, 0x2B),
+            Some((21, true)),
+            "Ctrl++ grabs Shift+equal, not KP_Add"
+        );
+        assert_eq!(
+            find_keycode(&equal_plus_and_keypad, 4, 21, 0x2A),
+            Some((22, true)),
+            "Ctrl+* grabs Shift+8, not KP_Multiply"
+        );
+        assert_eq!(
+            find_keycode(&equal_plus_and_keypad, 4, 21, 0xFFAB),
+            Some((23, false))
+        );
+        assert_eq!(find_keycode(&[0xFFAB, 0xFFAB], 2, 86, 0x2B), None);
     }
 
     #[test]
