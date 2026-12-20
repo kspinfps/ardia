@@ -58,9 +58,38 @@ fn has_copyable_page(c: &AppCoordinator, state: &BrowserState, source: &TabId) -
         && c.engine_tab(&live).is_some()
 }
 
-fn close_quietly(c: &AppCoordinator, tabs: Vec<TabId>) {
+pub fn forget_closed_clones(state: &BrowserState) {
+    with_forks(state, |_| ());
+}
+
+fn removes_only(c: &AppCoordinator, tabs: &[TabId]) -> bool {
+    let state = c.store().snapshot();
+    let Ok((next, _)) = state.reduce(
+        Action::ForgetTabs {
+            tabs: tabs.to_vec(),
+        },
+        ardia_state::store::now_ms(),
+        c.store().ids(),
+    ) else {
+        return false;
+    };
+    state
+        .tabs
+        .keys()
+        .filter(|tab| !next.tabs.contains_key(*tab))
+        .all(|tab| tabs.contains(tab))
+        && state
+            .windows
+            .keys()
+            .all(|window| next.windows.contains_key(window))
+}
+
+fn close_quietly(c: &AppCoordinator, tabs: Vec<TabId>) -> bool {
     if tabs.is_empty() {
-        return;
+        return true;
+    }
+    if !removes_only(c, &tabs) {
+        return false;
     }
     {
         let mut guard = c.bridge.lock();
@@ -76,6 +105,7 @@ fn close_quietly(c: &AppCoordinator, tabs: Vec<TabId>) {
     {
         log::debug!("a tab clone stayed open: {problem}");
     }
+    true
 }
 
 fn clone_tab(c: &AppCoordinator, connection: u64, params: &Value) -> Result<Value, ControlError> {
@@ -116,9 +146,22 @@ fn clone_tab(c: &AppCoordinator, connection: u64, params: &Value) -> Result<Valu
     let copied =
         c.bridge.lock().runtime(&copy).page_origin == crate::coordinator::PageOrigin::EngineCopy;
     if preserve_state && !copied {
-        close_quietly(c, vec![copy]);
+        if close_quietly(c, vec![copy.clone()]) {
+            return Err(refused(format!(
+                "Tab {source} wasn't cloned: {STATE_NOT_COPIED}."
+            )));
+        }
+        let after = c.store().snapshot();
+        with_forks(&after, |forks| {
+            forks.record(
+                copy.clone(),
+                source.clone(),
+                owner,
+                until_disconnect.then_some(connection),
+            )
+        });
         return Err(refused(format!(
-            "Tab {source} wasn't cloned: {STATE_NOT_COPIED}."
+            "Tab {source} wasn't cloned with its state, and its fresh copy {copy} stays open because closing it would close more; close it with tabs.closeClone once that changes."
         )));
     }
     if copied
@@ -187,7 +230,11 @@ fn close_clone(c: &AppCoordinator, connection: u64, params: &Value) -> Result<Va
         }
         CloseVerdict::OwnClone => {}
     }
-    close_quietly(c, vec![tab.clone()]);
+    if !close_quietly(c, vec![tab.clone()]) {
+        return Err(refused(format!(
+            "Closing tab {id} would also close its window or another tab, so the ardia command leaves it open."
+        )));
+    }
     let after = c.store().snapshot();
     let closed = after.tab(id).is_none();
     if closed {
@@ -199,7 +246,11 @@ fn close_clone(c: &AppCoordinator, connection: u64, params: &Value) -> Result<Va
 pub fn close_clones_of(c: &AppCoordinator, connection: u64) {
     let state = c.store().snapshot();
     let mine = with_forks(&state, |forks| forks.tethered_to(connection));
-    close_quietly(c, mine.clone());
+    for tab in &mine {
+        if !close_quietly(c, vec![tab.clone()]) {
+            log::debug!("tab clone {tab} stays open: closing it would close more than the clone");
+        }
+    }
     let after = c.store().snapshot();
     let gone = mine
         .iter()
@@ -413,5 +464,133 @@ mod tests {
             hidden_answer.message.replace(&private_tab, "<id>"),
             unknown_answer.message.replace("tab-nope", "<id>")
         );
+    }
+
+    #[test]
+    fn a_clone_restored_by_undo_is_no_longer_the_agents() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let world = World::new(1);
+        let window = world.app.store().snapshot().tabs[&world.front]
+            .window_id
+            .clone();
+        let made = clone_tab(
+            &world.app,
+            12,
+            &json!({ "tab": world.front.as_str(), "untilDisconnect": true }),
+        )
+        .expect("cloned");
+        let copy = TabId::new(made["tabId"].as_str().expect("a clone"));
+        world.pump();
+        world.app.dispatch_quietly(Action::ClearUnpinned {
+            window: window.clone(),
+        });
+        world.pump();
+        assert!(world.app.store().snapshot().tab(copy.as_str()).is_none());
+        world.app.dispatch_quietly(Action::UndoClear { window });
+        world.pump();
+        assert!(
+            world.app.store().snapshot().tab(copy.as_str()).is_some(),
+            "undo brings the tab back under its old id"
+        );
+        close_clones_of(&world.app, 12);
+        world.pump();
+        assert!(
+            world.app.store().snapshot().tab(copy.as_str()).is_some(),
+            "a tab the person brought back is theirs, not the disconnecting agent's"
+        );
+        let refused = close_clone(&world.app, 12, &json!({ "tab": copy.as_str() }))
+            .expect_err("no longer a clone");
+        assert_eq!(refused.code, "refused");
+    }
+
+    #[test]
+    fn closing_a_clone_never_closes_its_window_or_the_persons_tab() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let world = World::new(0);
+        let little = world
+            .app
+            .dispatch_action(Action::OpenWindow {
+                kind: ardia_state::windows::WindowKind::LittleArdia,
+                profile: None,
+                url: Some("https://little.example/".into()),
+                frame: None,
+            })
+            .expect("Little Ardia")
+            .window
+            .expect("its id");
+        world.pump();
+        let source = world
+            .app
+            .store()
+            .snapshot()
+            .window(little.as_str())
+            .expect("open")
+            .tab_ids[0]
+            .clone();
+        let made = clone_tab(&world.app, 3, &json!({ "tab": source.as_str() })).expect("cloned");
+        let copy = TabId::new(made["tabId"].as_str().expect("a clone"));
+        world.pump();
+        world
+            .app
+            .dispatch_quietly(Action::ActivateTab { tab: copy.clone() });
+        world.pump();
+        unload(&world, &source);
+        let answer = close_clone(&world.app, 3, &json!({ "tab": copy.as_str() }));
+        world.pump();
+        let state = world.app.store().snapshot();
+        assert!(
+            state.tab(source.as_str()).is_some(),
+            "the person's tab stays"
+        );
+        assert!(state.window(little.as_str()).is_some(), "its window stays");
+        match answer {
+            Ok(closed) => {
+                assert_eq!(closed["closed"], true);
+                assert!(state.tab(copy.as_str()).is_none());
+            }
+            Err(refused) => {
+                assert_eq!(refused.code, "refused");
+                assert!(state.tab(copy.as_str()).is_some());
+                let again = close_clone(&world.app, 3, &json!({ "tab": copy.as_str() }))
+                    .expect_err("still owned, still refused for the same reason");
+                assert!(
+                    again.message.contains("would also close"),
+                    "{}",
+                    again.message
+                );
+            }
+        }
+        close_clones_of(&world.app, 3);
+        world.pump();
+        let state = world.app.store().snapshot();
+        assert!(state.tab(source.as_str()).is_some());
+        assert!(state.window(little.as_str()).is_some());
+    }
+
+    #[test]
+    fn removes_only_rejects_a_removal_that_would_close_a_window() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let world = World::new(0);
+        let little = world
+            .app
+            .dispatch_action(Action::OpenWindow {
+                kind: ardia_state::windows::WindowKind::LittleArdia,
+                profile: None,
+                url: Some("https://only.example/".into()),
+                frame: None,
+            })
+            .expect("Little Ardia")
+            .window
+            .expect("its id");
+        world.pump();
+        let only = world
+            .app
+            .store()
+            .snapshot()
+            .window(little.as_str())
+            .expect("open")
+            .tab_ids[0]
+            .clone();
+        assert!(!removes_only(&world.app, std::slice::from_ref(&only)));
     }
 }

@@ -1323,7 +1323,7 @@ export async function requestWithFallback(client, nextId, action, params, saved)
   try {
     return await client.request(nextId(), action.method, params);
   } catch (error) {
-    if (!action.fallback) throw error;
+    if (!action.fallback || !/^unknown_method\b/.test(String(error?.message ?? ""))) throw error;
     const answer = await client.request(nextId(), action.fallback.method, resolveActionParams(action.fallback.params ?? {}, saved));
     const aliased = Object.entries(action.fallback.alias ?? {}).map(([to, from]) => [to, answer?.[from]]);
     return { ...answer, ...Object.fromEntries(aliased), fellBackTo: action.fallback.method };

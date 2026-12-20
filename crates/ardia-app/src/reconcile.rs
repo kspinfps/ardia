@@ -980,6 +980,7 @@ impl AppCoordinator {
         }
         let mut bridge = self.bridge.lock();
         bridge.forget_closed_tabs(state);
+        crate::control_ops::tab_fork::forget_closed_clones(state);
         bridge
             .tab_pictures
             .release_unpainted(!state.windows.is_empty());

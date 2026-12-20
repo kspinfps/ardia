@@ -82,6 +82,8 @@ test("a step with a fallback asks the older method when the newer one fails, and
   assert.equal(answer.fellBackTo, "tabs.duplicate");
   const strict = { method: "tabs.clone" };
   await assert.rejects(requestWithFallback(client, () => next++, strict, {}, saved), /unknown_method/);
+  const refusing = { async request(_id, method) { if (method === "tabs.clone") throw new Error("refused: Tab tab-1 wasn't cloned"); return { id: "tab-9" }; } };
+  await assert.rejects(requestWithFallback(refusing, () => next++, action, {}, saved), /refused/, "a build that has tabs.clone never hides its failure behind tabs.duplicate");
   const direct = { async request() { return { tabId: "tab-3" }; } };
   assert.deepEqual(await requestWithFallback(direct, () => next++, action, {}, saved), { tabId: "tab-3" });
 });
