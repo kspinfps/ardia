@@ -108,7 +108,7 @@ fn picture_of(frame: CaptureFrame) -> Option<sessions::Taken> {
 
 impl AppCoordinator {
     pub(crate) fn hidden_instance(&self) -> bool {
-        self.config.background || crate::screen_capture::background()
+        crate::screen_capture::background()
     }
 
     pub(crate) fn capture_shown_in(&self, window: &WindowId) -> Option<CaptureShown> {
