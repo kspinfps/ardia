@@ -1,5 +1,6 @@
 pub mod apply;
 pub mod area;
+pub mod claims;
 pub mod extract;
 pub mod open_tabs;
 pub mod small;
@@ -17,7 +18,7 @@ use ardia_state::windows::{BrowserWindow, WindowKind};
 use ardia_state::{BrowserState, ProfileId, WindowId};
 use serde_json::{Map, Value};
 
-use super::{CycleContext, InTodaysNames};
+use super::{CycleContext, InTodaysNames, UntilJoined};
 
 pub(super) fn local_group_depths(
     s: &BrowserState,
@@ -448,12 +449,15 @@ pub fn adapters(
             })),
             Box::new(small::LettersAdapter::new(cx, profile)),
         ];
-        list.extend(
-            area.into_iter()
-                .map(|adapter| Box::new(super::FromSession(adapter)) as Box<dyn Adapter>),
-        );
+        list.extend(area.into_iter().map(|adapter| {
+            Box::new(UntilJoined(Box::new(super::FromSession(adapter)))) as Box<dyn Adapter>
+        }));
     }
-    list.extend(open_tabs::adapters(cx, profile));
+    list.extend(
+        open_tabs::adapters(cx, profile)
+            .into_iter()
+            .map(|adapter| Box::new(UntilJoined(adapter)) as Box<dyn Adapter>),
+    );
     list
 }
 

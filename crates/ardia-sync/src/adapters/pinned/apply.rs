@@ -363,6 +363,7 @@ pub fn pinned_state(
                 .shift_remove(profile);
         }
     }
+    super::claims::claim_unsynced(&mut s, profile, visible, records);
     let new_pin_window = if shown { home.clone() } else { park.clone() };
     let scope: HashSet<WindowId> = [home.clone(), park.clone()].into_iter().collect();
     let mut ids = Ids::default();
