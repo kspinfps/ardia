@@ -22,20 +22,33 @@ impl<A: GlobalShortcut> Driver<A> {
     }
 
     pub fn sync(&mut self, coordinator: &AppCoordinator, codes: &mut impl KeyCodes) {
+        let keys = self.keys(coordinator, codes);
+        let claims = self
+            .registry
+            .sync(&mut self.adapter, keys, coordinator.config.background);
+        report(claims);
+    }
+
+    pub fn rebuild(&mut self, coordinator: &AppCoordinator, codes: &mut impl KeyCodes) {
+        self.wanted = None;
+        let keys = self.keys(coordinator, codes);
+        let claims = self
+            .registry
+            .rebuild(&mut self.adapter, keys, coordinator.config.background);
+        report(claims);
+    }
+
+    fn keys(&mut self, coordinator: &AppCoordinator, codes: &mut impl KeyCodes) -> HotKeys {
         let state = coordinator.store().snapshot();
         let active = self.follows_activation && app_active_noted();
-        let keys = match &self.wanted {
+        match &self.wanted {
             Some(wanted) if wanted.answers(&state, active) => wanted.keys,
             _ => {
                 let keys = HotKeys::wanted(&state, active, codes);
                 self.wanted = Some(WantedKeys::new(&state, active, keys));
                 keys
             }
-        };
-        let claims = self
-            .registry
-            .sync(&mut self.adapter, keys, coordinator.config.background);
-        report(claims);
+        }
     }
 
     pub fn revoked(&mut self, role: HotKeyRole, handle: A::Handle) {

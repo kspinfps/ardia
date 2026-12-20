@@ -90,6 +90,18 @@ impl<H: Copy + PartialEq> Registry<H> {
         })
     }
 
+    pub fn rebuild<A: GlobalShortcut<Handle = H>>(
+        &mut self,
+        adapter: &mut A,
+        keys: HotKeys,
+        background: bool,
+    ) -> Claims {
+        for role in HotKeyRole::ALL {
+            self.release(adapter, role);
+        }
+        self.sync(adapter, keys, background)
+    }
+
     pub fn revoke(&mut self, role: HotKeyRole, handle: H) -> Option<Chord> {
         let slot = self.slot(role);
         let (chord, live) = slot.registered?;
@@ -407,6 +419,28 @@ mod tests {
             Some((HotKeyRole::Little, chord(0), Claim::Registered))
         );
         assert_eq!(os.live_count(), 1);
+    }
+
+    #[test]
+    fn a_keyboard_remap_registers_every_chord_again_and_retries_taken_ones() {
+        let keys = HotKeys::of(Some(chord(0)), Some(chord(1)));
+        let mut os = Os::new([false, true]);
+        let mut registry = Registry::<usize>::default();
+        registry.sync(&mut os, keys, false);
+        let before = registry.handle(HotKeyRole::Little).expect("registered");
+        assert_eq!(registry.registered(HotKeyRole::Search), None);
+        os.refuse = [false, false];
+        let claims = registry.rebuild(&mut os, keys, false);
+        assert_eq!(
+            claims,
+            [
+                Some((HotKeyRole::Little, chord(0), Claim::Registered)),
+                Some((HotKeyRole::Search, chord(1), Claim::Registered))
+            ]
+        );
+        assert_ne!(registry.handle(HotKeyRole::Little), Some(before));
+        assert!(!registry.holds(HotKeyRole::Little, before));
+        holds(&registry, &os, keys);
     }
 
     #[test]

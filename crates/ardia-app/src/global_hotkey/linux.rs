@@ -173,6 +173,15 @@ fn pressed(
     }
 }
 
+fn keyboard_remapped(coordinator: &AppCoordinator) {
+    BACKEND.with(|cell| {
+        if let Some(Backend::X11(driver)) = cell.borrow_mut().as_mut() {
+            log::info!("the keyboard mapping changed, so the global shortcuts are grabbed again");
+            driver.rebuild(coordinator, &mut Keysyms);
+        }
+    });
+}
+
 fn revoked(_: &AppCoordinator, role: HotKeyRole, ticket: u64) {
     BACKEND.with(|cell| {
         if let Some(backend) = cell.borrow_mut().as_mut() {

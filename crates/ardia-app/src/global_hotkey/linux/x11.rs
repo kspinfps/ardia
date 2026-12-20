@@ -2,10 +2,10 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
-use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, Keycode, ModMask, Window};
+use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, Keycode, Mapping, ModMask, Window};
 use x11rb::rust_connection::RustConnection;
 
-use super::{hop, pressed};
+use super::{hop, keyboard_remapped, pressed};
 use crate::coordinator::AppCoordinator;
 use crate::global_hotkey::registry::{GlobalShortcut, Presses};
 use crate::global_hotkey::search::HotKeyRole;
@@ -93,6 +93,16 @@ pub fn find_keycode(
     Some((first.checked_add(u8::try_from(row).ok()?)?, shifted))
 }
 
+pub fn keyboard_mapping_changed(event: &Event) -> bool {
+    matches!(event, Event::MappingNotify(notify) if notify.request == Mapping::KEYBOARD)
+}
+
+fn physically_taken(grabs: &[Grab], keycode: Keycode, mods: u16) -> bool {
+    grabs
+        .iter()
+        .any(|grab| grab.keycode == keycode && grab.mods == mods)
+}
+
 fn grabbed(grabs: &Mutex<Vec<Grab>>, keycode: Keycode, state: u16) -> Option<Grab> {
     let mods = state & CHORD_MASK;
     grabs
@@ -172,6 +182,15 @@ impl GlobalShortcut for X11 {
     fn register(&mut self, role: HotKeyRole, chord: Chord) -> Option<u64> {
         let (keycode, shifted) = self.keycode(chord.key_code)?;
         let mods = x_modifiers(chord.modifiers) | if shifted { SHIFT } else { 0 };
+        let taken = physically_taken(
+            &self.grabs.lock().unwrap_or_else(PoisonError::into_inner),
+            keycode,
+            mods,
+        );
+        if taken {
+            log::info!("another global shortcut already holds this key");
+            return None;
+        }
         for (done, lock) in LOCK_STATES.iter().enumerate() {
             let grabbed = self
                 .connection
@@ -250,6 +269,9 @@ fn listen(
                     presses.released(grab.role, u64::from(key.time));
                 }
             }
+            event if keyboard_mapping_changed(&event) => {
+                hop(coordinator, keyboard_remapped);
+            }
             _ => {}
         }
     }
@@ -258,7 +280,8 @@ fn listen(
 #[cfg(test)]
 mod tests {
     use super::{
-        ALT, CONTROL, Grab, LOCK, NUM_LOCK, SHIFT, SUPER, find_keycode, grabbed, x_modifiers,
+        ALT, CONTROL, Grab, LOCK, NUM_LOCK, SHIFT, SUPER, find_keycode, grabbed,
+        keyboard_mapping_changed, physically_taken, x_modifiers,
     };
     use crate::global_hotkey::search::HotKeyRole;
     use crate::global_hotkey::{MOD_COMMAND, MOD_CONTROL, MOD_OPTION, MOD_SHIFT};
@@ -356,6 +379,40 @@ mod tests {
             Some((23, false))
         );
         assert_eq!(find_keycode(&[0xFFAB, 0xFFAB], 2, 86, 0x2B), None);
+    }
+
+    #[test]
+    fn two_roles_never_share_one_physical_grab() {
+        let little = Grab {
+            ticket: 1,
+            role: HotKeyRole::Little,
+            keycode: 61,
+            mods: CONTROL | SHIFT,
+        };
+        assert!(
+            physically_taken(&[little], 61, CONTROL | SHIFT),
+            "Ctrl+? and Ctrl+Shift+/ are the same key on a US keyboard"
+        );
+        assert!(!physically_taken(&[little], 61, CONTROL));
+        assert!(!physically_taken(&[], 61, CONTROL | SHIFT));
+    }
+
+    #[test]
+    fn a_keyboard_mapping_change_is_noticed() {
+        use x11rb::protocol::Event;
+        use x11rb::protocol::xproto::{Mapping, MappingNotifyEvent};
+        let notify = |request| {
+            Event::MappingNotify(MappingNotifyEvent {
+                response_type: 34,
+                sequence: 0,
+                request,
+                first_keycode: 8,
+                count: 248,
+            })
+        };
+        assert!(keyboard_mapping_changed(&notify(Mapping::KEYBOARD)));
+        assert!(!keyboard_mapping_changed(&notify(Mapping::POINTER)));
+        assert!(!keyboard_mapping_changed(&notify(Mapping::MODIFIER)));
     }
 
     #[test]
